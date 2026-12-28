@@ -1,4 +1,4 @@
-// The bar on screen, just above the taskbar. This file makes the window and
+// The bar on screen, attached to the taskbar. This file makes the window and
 // reacts to events. The drawing itself is in paint.rs.
 //
 // Windows' own functions can't promise Rust that they're being used correctly,
@@ -7,17 +7,17 @@
 
 use std::cell::RefCell;
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateSolidBrush, InvalidateRect, ValidateRect};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
-    GetWindowRect, IDC_ARROW, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    SW_SHOWNOACTIVATE, ShowWindow, WM_APP, WM_DESTROY, WM_PAINT, WM_RBUTTONUP, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
+    GWL_STYLE, GetMessageW, GetWindowRect, HWND_TOP, IDC_ARROW, LoadCursorW, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetParent,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_DESTROY, WM_RBUTTONUP, WNDCLASSW,
+    WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -35,6 +35,7 @@ const APPS_CHANGED: u32 = WM_APP + 1;
 /// What the bar remembers while it's open.
 struct Bar {
     window: HWND,
+    taskbar: HWND,
     painter: Painter,
     song: Option<NowPlaying>,
     session: Option<Session>,
@@ -53,61 +54,58 @@ const WIDTH: i32 = 340;
 const HEIGHT: i32 = 40;
 const GAP: i32 = 8;
 
-// The near-black background, #121316. Windows wants colours backwards:
-// blue, green, red.
-const BACKGROUND: COLORREF = COLORREF(0x161312);
-
 /// Shows the bar until it's closed. Right-click the bar to close it.
 pub fn show_bar() -> Result<()> {
     unsafe {
         // Without this, Windows would stretch the bar and make it blurry.
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
 
-        // Describe our kind of window: its colour, and who handles its messages.
+        // Describe our kind of window, and say who handles its messages.
         let instance = GetModuleHandleW(PCWSTR::null())?.into();
         let class = WNDCLASSW {
             lpfnWndProc: Some(handle_message),
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            hbrBackground: CreateSolidBrush(BACKGROUND),
             lpszClassName: w!("SpotifyDashBar"),
             ..Default::default()
         };
         RegisterClassW(&class);
 
-        // Find the taskbar, so we know where to put the bar.
         let taskbar = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())?;
-        let mut area = RECT::default();
-        GetWindowRect(taskbar, &mut area)?;
-
-        // 96 means 100% scaling, 144 means 150%, and so on.
-        let dpi = GetDpiForWindow(taskbar) as i32;
-        let scale = |size: i32| size * dpi / 96;
-
         let window = CreateWindowExW(
-            // Stay on top, stay out of Alt+Tab, and never take focus from a game.
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            // Stay out of Alt+Tab, and never take focus from a game. LAYERED
+            // means we give Windows a finished picture to show.
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class.lpszClassName,
             w!("Spotify dash"),
             // A plain rectangle with no title bar or border.
             WS_POPUP,
-            area.right - scale(WIDTH + GAP),
-            area.top - scale(HEIGHT + GAP),
-            scale(WIDTH),
-            scale(HEIGHT),
+            0,
+            0,
+            WIDTH,
+            HEIGHT,
             None,
             None,
             Some(instance),
             None,
         )?;
+
+        // Make the bar part of the taskbar, so it goes wherever the taskbar
+        // goes, and is covered by anything that covers it.
+        SetWindowLongPtrW(window, GWL_STYLE, WS_CHILD.0 as isize);
+        SetParent(window, Some(taskbar))?;
+        place(window, taskbar)?;
+
         let mut bar = Bar {
             window,
+            taskbar,
             painter: Painter::new(window)?,
             song: None,
             session: None,
             _apps: on_apps_change(notifier(window, APPS_CHANGED))?,
         };
         bar.connect()?;
+        bar.paint()?;
         BAR.set(Some(bar));
         let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
 
@@ -119,6 +117,32 @@ pub fn show_bar() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Puts the bar just left of the clock and the small icons beside it.
+fn place(window: HWND, taskbar: HWND) -> Result<()> {
+    unsafe {
+        // 96 means 100% scaling, 144 means 150%, and so on.
+        let dpi = GetDpiForWindow(taskbar) as i32;
+        let scale = |size: i32| size * dpi / 96;
+
+        let mut whole = RECT::default();
+        GetWindowRect(taskbar, &mut whole)?;
+        let icons = FindWindowExW(Some(taskbar), None, w!("TrayNotifyWnd"), PCWSTR::null())?;
+        let mut corner = RECT::default();
+        GetWindowRect(icons, &mut corner)?;
+
+        // Positions are counted from the taskbar's own top left corner.
+        SetWindowPos(
+            window,
+            Some(HWND_TOP),
+            corner.left - whole.left - scale(WIDTH + GAP),
+            (whole.bottom - whole.top - scale(HEIGHT)) / 2,
+            scale(WIDTH),
+            scale(HEIGHT),
+            SWP_NOACTIVATE,
+        )
+    }
 }
 
 impl Bar {
@@ -134,14 +158,14 @@ impl Bar {
         self.refresh()
     }
 
-    /// Reads the current song, and asks for a redraw if it's different.
+    /// Reads the current song, and redraws the bar if it's different.
     fn refresh(&mut self) -> Result<()> {
         let song = get_now_playing()?;
         if song != self.song {
             self.song = song;
-            unsafe {
-                let _ = InvalidateRect(Some(self.window), None, false);
-            }
+            // The icons by the clock may have moved since last time.
+            place(self.window, self.taskbar)?;
+            self.paint()?;
         }
         Ok(())
     }
@@ -192,12 +216,6 @@ extern "system" fn handle_message(
             }
             APPS_CHANGED => {
                 with_bar(Bar::connect);
-                LRESULT(0)
-            }
-            WM_PAINT => {
-                with_bar(Bar::paint);
-                // Tell Windows it's drawn, or it would keep asking.
-                let _ = ValidateRect(Some(window), None);
                 LRESULT(0)
             }
             WM_RBUTTONUP => {
