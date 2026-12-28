@@ -25,7 +25,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, Result, w};
 
 use crate::app::report;
-use crate::paint::Painter;
+use crate::media::NowPlaying;
+use crate::paint::Motion;
+use crate::panel_paint::PanelPainter;
 
 // Messages the panel sends to itself.
 const NEXT_FRAME: u32 = WM_APP;
@@ -48,7 +50,7 @@ struct Panel {
     // We line up with these two.
     bar: HWND,
     taskbar: HWND,
-    painter: Painter,
+    painter: PanelPainter,
     // The window you were using before, which gets the keyboard back.
     last_used: HWND,
     // How far open we are, from 0 to 1.
@@ -64,8 +66,9 @@ thread_local! {
     static PANEL: RefCell<Option<Panel>> = const { RefCell::new(None) };
 }
 
-/// Opens the panel, or closes it if it's already open.
-pub fn toggle(bar: HWND, taskbar: HWND, last_used: HWND) -> Result<()> {
+/// Opens the panel, or closes it if it's already open. The bar fills it in, by
+/// calling `draw` afterwards.
+pub fn toggle(bar: HWND, taskbar: HWND, last_used: HWND, song: &NowPlaying) -> Result<()> {
     PANEL.with_borrow_mut(|panel| {
         if let Some(panel) = panel {
             return if panel.is_closing {
@@ -75,7 +78,9 @@ pub fn toggle(bar: HWND, taskbar: HWND, last_used: HWND) -> Result<()> {
             };
         }
         // `insert` puts the new panel in its place, and lets us carry on with it.
-        panel.insert(Panel::new(bar, taskbar, last_used)?).reopen()
+        let panel = panel.insert(Panel::new(bar, taskbar, last_used)?);
+        report(panel.painter.set_song(song));
+        panel.reopen()
     })
 }
 
@@ -87,6 +92,47 @@ pub fn close_now() {
         report(listen_to_mouse(None));
         let _ = unsafe { DestroyWindow(panel.window) };
     }
+}
+
+/// Gets a new song ready, if the panel is open. `None` means Spotify has closed,
+/// which leaves nothing to show.
+pub fn set_song(song: Option<&NowPlaying>) {
+    with_panel(|panel| match song {
+        Some(song) => panel.painter.set_song(song),
+        None if panel.is_closing => Ok(()),
+        None => panel.close(),
+    });
+}
+
+/// Keeps the current song to one side, so it can slide away.
+pub fn keep_old_song() {
+    with_panel(|panel| {
+        panel.painter.keep_old_song();
+        Ok(())
+    });
+}
+
+pub fn forget_old_song() {
+    with_panel(|panel| {
+        panel.painter.forget_old_song();
+        Ok(())
+    });
+}
+
+/// How far the panel's text has to scroll, or `None` if it fits or is closed.
+pub fn scroll_distance() -> Option<f32> {
+    PANEL.with_borrow(|panel| panel.as_ref()?.painter.scroll_distance())
+}
+
+/// Draws the panel, if it's open. The bar calls this whenever it draws itself,
+/// so the two always match.
+pub fn draw(motion: &Motion) {
+    with_panel(|panel| {
+        if panel.painter.draw(motion)? {
+            panel.show()?;
+        }
+        Ok(())
+    });
 }
 
 /// Keeps the panel lined up when the bar slides along the taskbar.
@@ -127,10 +173,7 @@ impl Panel {
             )?;
 
             // If this fails, don't leave an unfinished window behind.
-            let painter = Painter::new(window).and_then(|painter| {
-                painter.draw_panel()?;
-                Ok(painter)
-            });
+            let painter = PanelPainter::new(window);
             if painter.is_err() {
                 let _ = DestroyWindow(window);
             }
@@ -205,7 +248,7 @@ impl Panel {
     }
 
     /// Shows the panel above the bar, as solid and as high as it should be now.
-    /// The picture was drawn when we opened, so this only moves and fades it.
+    /// The picture is already drawn, so this only moves and fades it.
     fn show(&self) -> Result<()> {
         let mut bar = RECT::default();
         let mut taskbar = RECT::default();
@@ -223,7 +266,7 @@ impl Panel {
             x: bar.right - scaled(WIDTH),
             y: taskbar.top - scaled(GAP + HEIGHT) + below,
         };
-        self.painter.show(Some(position), eased)
+        self.painter.show(position, eased)
     }
 
     /// Closes the panel if the mouse was pressed somewhere else.

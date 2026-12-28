@@ -398,6 +398,7 @@ impl Bar {
         if self.song.is_none() || !has_new_song || is_fullscreen() {
             self.change = None;
             self.painter.forget_old_song();
+            panel::forget_old_song();
             return;
         }
         // If you skip again while the old song is still leaving, let it carry on.
@@ -415,6 +416,7 @@ impl Bar {
             old_scroll: self.scrolled(),
         });
         self.painter.keep_old_song();
+        panel::keep_old_song();
     }
 
     fn change_step(&mut self) -> Result<()> {
@@ -425,6 +427,7 @@ impl Bar {
         {
             self.change = None;
             self.painter.forget_old_song();
+            panel::forget_old_song();
         }
         self.paint()
     }
@@ -518,7 +521,7 @@ impl Bar {
     /// if they both fit, or are already moving.
     fn start_scroll(&mut self, delay_ms: u32) -> Result<()> {
         let is_moving = matches!(self.scroll, Scroll::Moving(_));
-        if !is_moving && self.painter.scroll_distance().is_some() {
+        if !is_moving && self.scroll_distance().is_some() {
             self.scroll = Scroll::Waiting;
             unsafe { SetTimer(Some(self.window), SCROLL_TIMER, delay_ms, None) };
         }
@@ -543,7 +546,7 @@ impl Bar {
             self.scroll = Scroll::Moving(Instant::now());
             unsafe { SetTimer(Some(self.window), SCROLL_TIMER, SCROLL_TIMER_MS, None) };
         }
-        let distance = self.painter.scroll_distance();
+        let distance = self.scroll_distance();
         // Once both lines have gone all the way round, rest, then go again.
         if self.scrolled() >= distance.unwrap_or_default() {
             self.stop_scroll();
@@ -552,6 +555,13 @@ impl Bar {
             }
         }
         self.paint()
+    }
+
+    /// How far the text has to scroll, on the bar or in the panel, whichever is
+    /// longer. `None` means that it all fits.
+    fn scroll_distance(&self) -> Option<f32> {
+        let (bar, panel) = (self.painter.scroll_distance(), panel::scroll_distance());
+        if bar > panel { bar } else { panel }
     }
 
     /// How far the text has moved so far.
@@ -564,6 +574,7 @@ impl Bar {
 
     /// Gives the painter the current song, to get it ready for drawing.
     fn load_song(&mut self) -> Result<()> {
+        panel::set_song(self.song.as_ref());
         self.painter.set_song(self.song.as_ref())
     }
 
@@ -668,11 +679,14 @@ impl Bar {
             Some(Button::Previous) => self.worker.ask(Action::Previous),
             Some(Button::PlayPause) => self.worker.ask(Action::Toggle),
             Some(Button::Next) => self.worker.ask(Action::Next),
-            // There's nothing to show while Spotify is closed.
-            None if self.song.is_none() => {}
             None => {
-                panel::toggle(self.window, self.taskbar, self.last_used)?;
-                self.remember_focus(); // it has just changed
+                // There's nothing to show while Spotify is closed.
+                if let Some(song) = &self.song {
+                    panel::toggle(self.window, self.taskbar, self.last_used, song)?;
+                    self.remember_focus(); // it has just changed
+                    self.start_scroll(NEW_SONG_DELAY_MS)?;
+                    self.paint()?;
+                }
             }
         }
         Ok(())
@@ -683,7 +697,7 @@ impl Bar {
         let motion = Motion {
             glow: self.glow,
             scroll: self.scrolled(),
-            progress: self.progress.map(|progress| progress.share(is_playing)),
+            progress: self.progress.map(|progress| progress.now(is_playing)),
             change: self.change.as_ref().map(|change| Change {
                 done: change.done(),
                 backwards: change.backwards,
@@ -696,6 +710,7 @@ impl Bar {
             report(self.load_song());
             self.painter.draw(self.song.as_ref(), &motion)?;
         }
+        panel::draw(&motion);
         Ok(())
     }
 }

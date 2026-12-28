@@ -47,21 +47,33 @@ pub struct Progress {
     updated: DateTime,
 }
 
+/// How much of the song has played by now.
+pub struct Played {
+    /// From 0 to 1.
+    pub share: f32,
+    pub seconds: i64,
+    /// How long the whole song is, in seconds.
+    pub length: i64,
+}
+
 impl Progress {
-    /// How much of the song has played by now, from 0 to 1.
+    /// Works out how far through the song we are right now.
     ///
     /// Spotify only tells us every few seconds, so while it's playing we add on
     /// the time that has passed since then.
-    pub fn share(&self, is_playing: bool) -> f32 {
+    pub fn now(&self, is_playing: bool) -> Played {
         let mut position = self.position;
         if is_playing {
             position += DateTime::now() - self.updated;
         }
-        let share = position.ticks() as f32 / self.length.ticks() as f32;
-        share.clamp(0.0, 1.0)
+        let position = position.clamp(TimeSpan::from_ticks(0), self.length);
+        Played {
+            share: position.ticks() as f32 / self.length.ticks() as f32,
+            seconds: position.whole_seconds(),
+            length: self.length.whole_seconds(),
+        }
     }
 }
-
 /// Everything we can ask Spotify to do.
 #[derive(Clone, Copy)]
 pub enum Action {

@@ -1,0 +1,496 @@
+// The drawing tools that the bar and the panel share. They use two parts of
+// Windows: Direct2D for shapes and colours, and DirectWrite for text.
+//
+// The taskbar hides anything drawn straight into a window on top of it. So we
+// draw a picture in memory, then hand Windows the finished picture to show.
+
+use std::cell::OnceCell;
+
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
+    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
+    ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
+    IDWriteFactory5, IDWriteFontCollection1, IDWriteTextLayout1,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC, SelectObject,
+};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, ULW_ALPHA, UpdateLayeredWindow};
+use windows::core::{Interface, Result, w};
+use windows_numerics::Vector2;
+
+use crate::cover;
+
+// The font file is stored inside the .exe, so it doesn't need installing.
+static FONT: &[u8] = include_bytes!("../assets/GeistMono-Medium.ttf");
+
+pub const BACKGROUND: D2D1_COLOR_F = color(0x121316);
+pub const TEXT: D2D1_COLOR_F = color(0xf2f1ee);
+pub const MUTED: D2D1_COLOR_F = color(0xa3a29f);
+// Shown in place of a missing cover.
+const PLACEHOLDER: D2D1_COLOR_F = color(0x1d1e22);
+// The part of the progress line that hasn't played yet.
+const DIVIDER: D2D1_COLOR_F = color(0x44454b);
+
+/// Extra space after each letter, as a share of the text size.
+const LETTER_SPACING: f32 = 0.08;
+/// The space between the end of scrolling text and its next copy.
+const SCROLL_GAP: f32 = 40.0;
+const ICON_THICKNESS: f32 = 1.4;
+
+/// A list of points (x, y) joined by straight lines. If it ends where it began,
+/// all of its corners come out sharp.
+pub type Shape = &'static [[f32; 2]];
+
+/// Turns a web colour like 0xf2f1ee into what Direct2D wants: red, green and
+/// blue as numbers from 0 to 1.
+const fn color(hex: u32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: ((hex >> 16) & 0xff) as f32 / 255.0,
+        g: ((hex >> 8) & 0xff) as f32 / 255.0,
+        b: (hex & 0xff) as f32 / 255.0,
+        a: 1.0,
+    }
+}
+
+/// Mixes two colours. An `amount` of 0 gives the first, and 1 gives the second.
+pub fn mix(first: D2D1_COLOR_F, second: D2D1_COLOR_F, amount: f32) -> D2D1_COLOR_F {
+    let blend = |a: f32, b: f32| a + (b - a) * amount;
+    D2D1_COLOR_F {
+        r: blend(first.r, second.r),
+        g: blend(first.g, second.g),
+        b: blend(first.b, second.b),
+        a: blend(first.a, second.a),
+    }
+}
+
+/// The same colour, but faded. A `solid` of 0 is invisible, and 1 is unchanged.
+pub fn fade(color: D2D1_COLOR_F, solid: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { a: solid, ..color }
+}
+
+/// A rectangle, from its top left corner and its size.
+pub fn area(left: f32, top: f32, width: f32, height: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+/// One line of the song's text, worked out once so that drawing it is quick.
+pub struct PreparedLine {
+    /// Cut off with "..." if it's too long.
+    short: IDWriteTextLayout1,
+    /// All of it, for scrolling.
+    full: IDWriteTextLayout1,
+    // How much space it has.
+    room: f32,
+    /// How far it has to scroll to get back to where it started, or `None` if
+    /// it fits.
+    pub distance: Option<f32>,
+}
+
+/// The picture for one window, and the tools to draw it.
+pub struct Canvas {
+    window: HWND,
+    target: ID2D1DCRenderTarget,
+    // The picture in memory, and the handle used to work with it.
+    picture: HBITMAP,
+    memory: HDC,
+    whole: RECT,
+    writer: IDWriteFactory5,
+    fonts: IDWriteFontCollection1,
+    // Makes the icons' shapes.
+    factory: ID2D1Factory,
+    // The window's size at 100% scaling, and how much bigger it really is.
+    pub width: f32,
+    pub height: f32,
+    pub scale: f32,
+}
+
+impl Canvas {
+    pub fn new(window: HWND) -> Result<Canvas> {
+        unsafe {
+            let mut whole = RECT::default();
+            GetClientRect(window, &mut whole)?;
+            let dpi = GetDpiForWindow(window) as f32;
+
+            // SOFTWARE means the processor does the drawing. For windows this
+            // small that's quick, and it leaves the graphics card to games.
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let target = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+                ..Default::default()
+            })?;
+            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let (writer, fonts) = text_tools()?;
+
+            // Make the blank picture. The minus sign means "first row at the top".
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: whole.right,
+                    biHeight: -whole.bottom,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut pixels = std::ptr::null_mut();
+            let picture = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut pixels, None, 0)?;
+            let memory = CreateCompatibleDC(None);
+            SelectObject(memory, picture.into());
+
+            let scale = dpi / 96.0;
+            Ok(Canvas {
+                window,
+                target,
+                picture,
+                memory,
+                whole,
+                writer,
+                fonts,
+                factory,
+                width: whole.right as f32 / scale,
+                height: whole.bottom as f32 / scale,
+                scale,
+            })
+        }
+    }
+
+    /// Starts a new picture, and lets `contents` fill it in.
+    pub fn draw(&self, contents: impl FnOnce() -> Result<()>) -> Result<()> {
+        unsafe {
+            self.target.BindDC(self.memory, &self.whole)?;
+            self.target.BeginDraw();
+            self.target.Clear(Some(&BACKGROUND));
+            let drawn = contents();
+            // Always finish the picture, even if part of it failed.
+            self.target.EndDraw(None, None)?;
+            drawn
+        }
+    }
+
+    /// Hands the finished picture to Windows. `position` can move the window too,
+    /// and `solid` fades it, from 0 (invisible) to 1.
+    pub fn show(&self, position: Option<POINT>, solid: f32) -> Result<()> {
+        let size = SIZE {
+            cx: self.whole.right,
+            cy: self.whole.bottom,
+        };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            SourceConstantAlpha: (solid * 255.0) as u8,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+            ..Default::default()
+        };
+        unsafe {
+            UpdateLayeredWindow(
+                self.window,
+                None,
+                position.as_ref().map(|position| position as *const POINT),
+                Some(&size),
+                Some(self.memory),
+                Some(&POINT::default()),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+        }
+    }
+
+    /// Hides whatever `contents` draws outside of `area`.
+    pub fn inside(&self, area: D2D_RECT_F, contents: impl FnOnce() -> Result<()>) -> Result<()> {
+        unsafe {
+            self.target
+                .PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
+            let drawn = contents();
+            // Always undo the limit, even if part of the drawing failed.
+            self.target.PopAxisAlignedClip();
+            drawn
+        }
+    }
+
+    /// Fills a rectangle with one colour.
+    pub fn fill(&self, area: D2D_RECT_F, color: D2D1_COLOR_F) -> Result<()> {
+        unsafe {
+            let brush = self.target.CreateSolidColorBrush(&color, None)?;
+            self.target.FillRectangle(&area, &brush);
+        }
+        Ok(())
+    }
+
+    /// Draws a small bracket in each corner, `gap` away from the edges.
+    pub fn draw_corners(&self, gap: f32, length: f32) -> Result<()> {
+        let (right, bottom) = (self.width - gap, self.height - gap);
+        for y in [gap, bottom - 1.0] {
+            self.fill(area(gap, y, length, 1.0), TEXT)?;
+            self.fill(area(right - length, y, length, 1.0), TEXT)?;
+        }
+        for x in [gap, right - 1.0] {
+            self.fill(area(x, gap, 1.0, length), TEXT)?;
+            self.fill(area(x, bottom - length, 1.0, length), TEXT)?;
+        }
+        Ok(())
+    }
+
+    /// Draws the thin line that shows how much of the song has played.
+    pub fn draw_progress(&self, left: f32, right: f32, top: f32, share: f32) -> Result<()> {
+        let width = right - left;
+        self.fill(area(left, top, width, 1.0), DIVIDER)?;
+        self.fill(area(left, top, width * share, 1.0), TEXT)
+    }
+
+    /// Reads an album cover, `size` wide. `file` is the image file's bytes, or
+    /// empty if there's no cover.
+    pub fn prepare_cover(&self, file: &[u8], size: f32) -> Result<Option<ID2D1Bitmap>> {
+        if file.is_empty() {
+            return Ok(None);
+        }
+        let pixels = (size * self.scale).round() as u32;
+        cover::load(&self.target, file, pixels).map(Some)
+    }
+
+    /// Draws the album cover, or a plain square if there isn't one.
+    pub fn draw_cover(
+        &self,
+        cover: &Option<ID2D1Bitmap>,
+        square: D2D_RECT_F,
+        solid: f32,
+    ) -> Result<()> {
+        let Some(cover) = cover else {
+            return self.fill(square, fade(PLACEHOLDER, solid));
+        };
+        let smooth = D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+        unsafe {
+            self.target
+                .DrawBitmap(cover, Some(&square), solid, smooth, None);
+        }
+        Ok(())
+    }
+
+    /// Draws an icon's shapes, with the top left of its grid at `x`, `y`.
+    pub fn draw_icon(&self, icon: &[Shape], x: f32, y: f32, color: D2D1_COLOR_F) -> Result<()> {
+        let place = |point: &[f32; 2]| Vector2 {
+            x: x + point[0],
+            y: y + point[1],
+        };
+        unsafe {
+            let brush = self.target.CreateSolidColorBrush(&color, None)?;
+            for shape in icon {
+                // `[first, .., last]` looks at both ends of the list at once.
+                let [first, .., last] = shape else {
+                    continue; // one point isn't enough for a line
+                };
+                let end = if first == last {
+                    D2D1_FIGURE_END_CLOSED
+                } else {
+                    D2D1_FIGURE_END_OPEN
+                };
+                let outline = self.factory.CreatePathGeometry()?;
+                let pen = outline.Open()?;
+                pen.BeginFigure(place(first), D2D1_FIGURE_BEGIN_HOLLOW);
+                for point in &shape[1..] {
+                    pen.AddLine(place(point));
+                }
+                pen.EndFigure(end);
+                pen.Close()?;
+                self.target
+                    .DrawGeometry(&outline, &brush, ICON_THICKNESS, None);
+            }
+        }
+        Ok(())
+    }
+
+    /// Gets a line of text ready, which has to fit in `room` or else scroll.
+    pub fn prepare_line(&self, text: &str, size: f32, room: f32) -> Result<PreparedLine> {
+        // Give it far more room than it needs, to find out its full width.
+        let full = self.lay_out(text, size, 10_000.0)?;
+        let width = width_of(&full)?;
+        Ok(PreparedLine {
+            short: self.lay_out(text, size, room)?,
+            full,
+            room,
+            distance: (width > room).then_some(width + SCROLL_GAP),
+        })
+    }
+
+    /// Draws a line of the song's text, partway through scrolling if it's too
+    /// long. A second copy follows the first, so it runs smoothly back round.
+    pub fn draw_prepared(
+        &self,
+        line: &PreparedLine,
+        left: f32,
+        top: f32,
+        color: D2D1_COLOR_F,
+        scroll: f32,
+    ) -> Result<()> {
+        let distance = line.distance.unwrap_or_default();
+        if scroll == 0.0 || scroll >= distance {
+            // It fits, hasn't started, or has already gone all the way round.
+            return self.draw_layout(&line.short, left, top, color);
+        }
+        // The text slides out of sight at both ends of its space.
+        self.inside(area(left, 0.0, line.room, self.height), || {
+            self.draw_layout(&line.full, left - scroll, top, color)?;
+            self.draw_layout(&line.full, left - scroll + distance, top, color)
+        })
+    }
+
+    /// Draws a short piece of text that doesn't need to scroll.
+    pub fn draw_text(
+        &self,
+        text: &str,
+        size: f32,
+        left: f32,
+        top: f32,
+        color: D2D1_COLOR_F,
+    ) -> Result<()> {
+        let layout = self.lay_out(text, size, self.width - left)?;
+        self.draw_layout(&layout, left, top, color)
+    }
+
+    /// The same, but ending at `right` instead of starting at `left`.
+    pub fn draw_text_right(
+        &self,
+        text: &str,
+        size: f32,
+        right: f32,
+        top: f32,
+        color: D2D1_COLOR_F,
+    ) -> Result<()> {
+        let layout = self.lay_out(text, size, right)?;
+        // The space after the last letter doesn't count.
+        let width = width_of(&layout)? - size * LETTER_SPACING;
+        self.draw_layout(&layout, right - width, top, color)
+    }
+
+    fn draw_layout(
+        &self,
+        layout: &IDWriteTextLayout1,
+        x: f32,
+        y: f32,
+        color: D2D1_COLOR_F,
+    ) -> Result<()> {
+        unsafe {
+            let brush = self.target.CreateSolidColorBrush(&color, None)?;
+            let position = Vector2 { x, y };
+            self.target
+                .DrawTextLayout(position, layout, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+        Ok(())
+    }
+
+    /// Works out where each letter goes, in capitals. Text that's wider than
+    /// `room` gets cut off with "..." at the end.
+    fn lay_out(&self, text: &str, size: f32, room: f32) -> Result<IDWriteTextLayout1> {
+        // Windows wants text as a list of 16-bit numbers.
+        let letters: Vec<u16> = text.to_uppercase().encode_utf16().collect();
+        unsafe {
+            let format = self.writer.CreateTextFormat(
+                w!("Geist Mono"),
+                &self.fonts,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("en-gb"),
+            )?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            let dots = self.writer.CreateEllipsisTrimmingSign(&format)?;
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                ..Default::default()
+            };
+            format.SetTrimming(&trimming, &dots)?;
+
+            let layout: IDWriteTextLayout1 = self
+                .writer
+                .CreateTextLayout(&letters, &format, room, size * 1.5)?
+                .cast()?;
+            let everything = DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: letters.len() as u32,
+            };
+            layout.SetCharacterSpacing(0.0, size * LETTER_SPACING, 0.0, everything)?;
+            Ok(layout)
+        }
+    }
+}
+
+/// Runs by itself when a Canvas is no longer needed, to give the picture's
+/// memory back to Windows.
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteDC(self.memory);
+            let _ = DeleteObject(self.picture.into());
+        }
+    }
+}
+
+fn width_of(layout: &IDWriteTextLayout1) -> Result<f32> {
+    let mut measured = DWRITE_TEXT_METRICS::default();
+    unsafe { layout.GetMetrics(&mut measured)? };
+    Ok(measured.widthIncludingTrailingWhitespace)
+}
+
+/// What we need for writing text: DirectWrite itself, and our font.
+type TextTools = (IDWriteFactory5, IDWriteFontCollection1);
+
+thread_local! {
+    // Empty until it's first needed. The bar and the panel share it, so opening
+    // the panel doesn't load the font again.
+    static TEXT_TOOLS: OnceCell<TextTools> = const { OnceCell::new() };
+}
+
+fn text_tools() -> Result<TextTools> {
+    TEXT_TOOLS.with(|tools| {
+        if let Some(tools) = tools.get() {
+            return Ok(tools.clone()); // only copies the links, not the font
+        }
+        let writer: IDWriteFactory5 = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let fonts = load_font(&writer)?;
+        Ok(tools.get_or_init(|| (writer, fonts)).clone())
+    })
+}
+
+/// Makes the font inside our .exe available to DirectWrite.
+fn load_font(writer: &IDWriteFactory5) -> Result<IDWriteFontCollection1> {
+    unsafe {
+        let loader = writer.CreateInMemoryFontFileLoader()?;
+        writer.RegisterFontFileLoader(&loader)?;
+        let file = loader.CreateInMemoryFontFileReference(
+            writer,
+            FONT.as_ptr().cast(),
+            FONT.len() as u32,
+            None,
+        )?;
+        let builder = writer.CreateFontSetBuilder()?;
+        builder.AddFontFile(&file)?;
+        writer.CreateFontCollectionFromFontSet(&builder.CreateFontSet()?)
+    }
+}

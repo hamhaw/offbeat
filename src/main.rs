@@ -11,7 +11,9 @@
 //   app.rs       keeps the app running: the icon by the clock and its menu
 //   window.rs    the bar on the taskbar
 //   panel.rs     the panel that opens above it
-//   paint.rs     draws them both
+//   paint.rs     draws the bar
+//   panel_paint.rs   draws the panel
+//   canvas.rs    the drawing tools they share
 //   cover.rs     gets the album cover ready to draw
 //   media.rs     talks to Spotify
 //   worker.rs    waits for Spotify, so the bar doesn't have to
@@ -22,10 +24,12 @@
 
 // Tells Rust to include our other files.
 mod app;
+mod canvas;
 mod cover;
 mod media;
 mod paint;
 mod panel;
+mod panel_paint;
 mod startup;
 mod window;
 mod worker;
