@@ -9,6 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -28,14 +29,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, Result, w};
 
 use crate::app::report;
-use crate::media::{Action, NowPlaying};
-use crate::paint::{BUTTONS, Button, Painter};
-use crate::worker::Worker;
+use crate::media::{Action, NowPlaying, Progress};
+use crate::paint::{BUTTONS, Button, Motion, Painter};
+use crate::worker::{News, Worker};
 
 // Our own message, sent when the worker has news about the song. Windows keeps
 // the numbers from WM_APP upwards free for apps to use.
 const SONG_CHANGED: u32 = WM_APP;
 const ICONS_MOVED: u32 = WM_APP + 1;
+// The bar sends itself this one, to move the next bit of a slide.
+const SLIDE_ON: u32 = WM_APP + 2;
 
 // Windows' message for "the mouse has left".
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -50,12 +53,32 @@ enum Scroll {
     Moving(Instant),
 }
 
+/// Where the bar goes, counted from the taskbar's own top left corner.
+struct Spot {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+/// A slide that's happening now: where it began, where it's going, and when it
+/// started.
+struct Slide {
+    from: i32,
+    to: i32,
+    start: Instant,
+}
+
 /// What the bar remembers while it's open.
 struct Bar {
     window: HWND,
     taskbar: HWND,
     painter: Painter,
     song: Option<NowPlaying>,
+    progress: Option<Progress>,
+    // How far along the taskbar the bar is.
+    x: i32,
+    slide: Option<Slide>,
     // Talks to Spotify for us, so that the bar never has to wait.
     worker: Worker,
     // The button under the mouse, if there is one.
@@ -99,6 +122,15 @@ const SCROLL_TIMER_MS: u32 = 10;
 // How long to wait before scrolling, for a new song and for the mouse.
 const NEW_SONG_DELAY_MS: u32 = 2000;
 const MOUSE_DELAY_MS: u32 = 300;
+/// How long to rest before scrolling the same song again.
+const SCROLL_REST_MS: u32 = 5000;
+
+// How often to move the progress line along.
+const PROGRESS_TIMER: usize = 3;
+const PROGRESS_TIMER_MS: u32 = 1000;
+
+/// How long the bar takes to slide to a new place.
+const SLIDE_SECONDS: f32 = 0.2;
 
 /// Puts the bar on the taskbar.
 pub fn open_bar() -> Result<()> {
@@ -149,13 +181,17 @@ fn attach(window: HWND, taskbar: HWND) -> Result<()> {
         // goes, and is covered by anything that covers it.
         SetWindowLongPtrW(window, GWL_STYLE, WS_CHILD.0 as isize);
         SetParent(window, Some(taskbar))?;
-        place(window, taskbar)?;
+        let spot = find_spot(taskbar)?;
+        move_to(window, &spot)?;
 
         let mut bar = Bar {
             window,
             taskbar,
             painter: Painter::new(window)?,
             song: None,
+            progress: None,
+            x: spot.x,
+            slide: None,
             worker: Worker::start(notifier(window, SONG_CHANGED)),
             hovered: None,
             glow: [0.0; BUTTONS.len()],
@@ -185,8 +221,8 @@ fn find_icons(taskbar: HWND) -> Result<HWND> {
     unsafe { FindWindowExW(Some(taskbar), None, w!("TrayNotifyWnd"), PCWSTR::null()) }
 }
 
-/// Puts the bar just left of the clock and the small icons beside it.
-fn place(window: HWND, taskbar: HWND) -> Result<()> {
+/// Works out where the bar goes: just left of the clock and small icons.
+fn find_spot(taskbar: HWND) -> Result<Spot> {
     unsafe {
         // 96 means 100% scaling, 144 means 150%, and so on.
         let dpi = GetDpiForWindow(taskbar) as i32;
@@ -197,14 +233,24 @@ fn place(window: HWND, taskbar: HWND) -> Result<()> {
         let mut corner = RECT::default();
         GetWindowRect(find_icons(taskbar)?, &mut corner)?;
 
-        // Positions are counted from the taskbar's own top left corner.
+        Ok(Spot {
+            x: corner.left - whole.left - scale(WIDTH + GAP),
+            y: (whole.bottom - whole.top - scale(HEIGHT)) / 2,
+            width: scale(WIDTH),
+            height: scale(HEIGHT),
+        })
+    }
+}
+
+fn move_to(window: HWND, spot: &Spot) -> Result<()> {
+    unsafe {
         SetWindowPos(
             window,
             Some(HWND_TOP),
-            corner.left - whole.left - scale(WIDTH + GAP),
-            (whole.bottom - whole.top - scale(HEIGHT)) / 2,
-            scale(WIDTH),
-            scale(HEIGHT),
+            spot.x,
+            spot.y,
+            spot.width,
+            spot.height,
             SWP_NOACTIVATE,
         )
     }
@@ -264,33 +310,120 @@ extern "system" fn something_moved(
 impl Bar {
     /// Collects the worker's news, and redraws the bar if there is any.
     fn refresh(&mut self) -> Result<()> {
-        if let Some(song) = self.worker.latest() {
-            let text = |song: &Option<NowPlaying>| {
-                let song = song.as_ref()?;
-                Some((song.title.clone(), song.artist.clone()))
-            };
-            let is_new = text(&song) != text(&self.song);
-            self.song = song;
-            // Without its cover, the bar is still useful, so carry on.
-            report(self.load_cover());
-            if is_new {
-                self.stop_scroll();
-                // Don't spend anything on this while a game has the screen.
-                if !is_fullscreen() {
-                    self.start_scroll(NEW_SONG_DELAY_MS)?;
+        let news = self.worker.news();
+        if news.is_empty() {
+            return Ok(());
+        }
+        let mut is_new_song = false;
+        for item in news {
+            match item {
+                News::Song(song) => {
+                    self.change_song(song)?;
+                    is_new_song = true;
                 }
+                News::Progress(progress) => self.progress = progress,
             }
-            self.paint()?;
+        }
+        // Don't spend anything on moving parts while a game has the screen.
+        // Spotify sends news every few seconds, so they soon start again.
+        if is_fullscreen() {
+            // Still draw a new song once, so it's right when the game closes.
+            return if is_new_song { self.paint() } else { Ok(()) };
+        }
+        if self.is_playing() {
+            unsafe { SetTimer(Some(self.window), PROGRESS_TIMER, PROGRESS_TIMER_MS, None) };
+            if self.scroll == Scroll::Still {
+                self.start_scroll(SCROLL_REST_MS)?;
+            }
+        }
+        self.paint()
+    }
+
+    fn change_song(&mut self, song: Option<NowPlaying>) -> Result<()> {
+        let text = |song: &Option<NowPlaying>| {
+            let song = song.as_ref()?;
+            Some((song.title.clone(), song.artist.clone()))
+        };
+        let is_new = text(&song) != text(&self.song);
+        self.song = song;
+        // Without its cover, the bar is still useful, so carry on.
+        report(self.load_song());
+        if is_new {
+            self.stop_scroll();
+            self.start_scroll(NEW_SONG_DELAY_MS)?;
         }
         Ok(())
     }
-    /// Scrolls the title and artist round once, after a short wait. Does nothing
-    /// if they both fit, or are already scrolling.
-    fn start_scroll(&mut self, delay_ms: u32) -> Result<()> {
-        let Some(song) = &self.song else {
+
+    fn is_playing(&self) -> bool {
+        self.song.as_ref().is_some_and(|song| song.is_playing)
+    }
+
+    /// Moves the progress line along, once a second while a song is playing.
+    fn progress_step(&mut self) -> Result<()> {
+        if !self.is_playing() || is_fullscreen() {
+            return unsafe { KillTimer(Some(self.window), PROGRESS_TIMER) };
+        }
+        self.paint()
+    }
+
+    /// Starts sliding to our new place, now that the icons have moved.
+    fn start_slide(&mut self) -> Result<()> {
+        let spot = find_spot(self.taskbar)?;
+        // Nobody can see the bar behind a game, so go straight there.
+        if spot.x == self.x || is_fullscreen() {
+            self.slide = None;
+            self.x = spot.x;
+            return move_to(self.window, &spot);
+        }
+        // Windows can mention the same move several times. Only start again if
+        // we're going somewhere new.
+        let is_sliding = self.slide.is_some();
+        if self.slide.as_ref().is_none_or(|slide| slide.to != spot.x) {
+            self.slide = Some(Slide {
+                from: self.x,
+                to: spot.x,
+                start: Instant::now(),
+            });
+        }
+        if is_sliding {
+            return Ok(()); // the next step is already on its way
+        }
+        self.slide_step()
+    }
+
+    /// Moves the bar a little further, once each time the screen refreshes. This
+    /// only moves the picture that Windows already has, so nothing is redrawn.
+    fn slide_step(&mut self) -> Result<()> {
+        let Some(slide) = &self.slide else {
             return Ok(());
         };
-        if self.scroll == Scroll::Still && self.painter.scroll_distance(song)?.is_some() {
+        let done = (slide.start.elapsed().as_secs_f32() / SLIDE_SECONDS).min(1.0);
+        // Start quickly and slow down towards the end, which looks smoother.
+        let eased = 1.0 - (1.0 - done).powi(3);
+        let distance = (slide.to - slide.from) as f32;
+
+        let mut spot = find_spot(self.taskbar)?;
+        spot.x = slide.from + (distance * eased).round() as i32;
+        self.x = spot.x;
+        move_to(self.window, &spot)?;
+
+        if done == 1.0 {
+            self.slide = None;
+            return Ok(());
+        }
+        unsafe {
+            // Wait for the screen to show this step, which takes a few thousandths
+            // of a second, then ask for the next one.
+            DwmFlush()?;
+            PostMessageW(Some(self.window), SLIDE_ON, WPARAM(0), LPARAM(0))
+        }
+    }
+    /// Scrolls the title and artist round once, after a short wait. Does nothing
+    /// if they both fit, or are already moving.
+    fn start_scroll(&mut self, delay_ms: u32) -> Result<()> {
+        let is_moving = matches!(self.scroll, Scroll::Moving(_));
+        if !is_moving && self.painter.scroll_distance().is_some() {
             self.scroll = Scroll::Waiting;
             unsafe { SetTimer(Some(self.window), SCROLL_TIMER, delay_ms, None) };
         }
@@ -307,17 +440,21 @@ impl Bar {
     /// Runs each time the scroll's timer goes off.
     fn scroll_step(&mut self) -> Result<()> {
         if self.scroll == Scroll::Waiting {
+            if is_fullscreen() {
+                self.stop_scroll();
+                return Ok(());
+            }
             // The wait is over, so start moving, with a much quicker timer.
             self.scroll = Scroll::Moving(Instant::now());
             unsafe { SetTimer(Some(self.window), SCROLL_TIMER, SCROLL_TIMER_MS, None) };
         }
-        let distance = match &self.song {
-            Some(song) => self.painter.scroll_distance(song)?,
-            None => None,
-        };
-        // Stop once both lines have gone all the way round.
+        let distance = self.painter.scroll_distance();
+        // Once both lines have gone all the way round, rest, then go again.
         if self.scrolled() >= distance.unwrap_or_default() {
             self.stop_scroll();
+            if self.is_playing() {
+                self.start_scroll(SCROLL_REST_MS)?;
+            }
         }
         self.paint()
     }
@@ -330,10 +467,9 @@ impl Bar {
         }
     }
 
-    /// Gives the painter the current song's cover.
-    fn load_cover(&mut self) -> Result<()> {
-        let image = self.song.as_ref().map(|song| song.cover.as_slice());
-        self.painter.set_cover(image.unwrap_or_default())
+    /// Gives the painter the current song, to get it ready for drawing.
+    fn load_song(&mut self) -> Result<()> {
+        self.painter.set_song(self.song.as_ref())
     }
 
     /// Finds the button at this spot. There are none while Spotify is closed.
@@ -435,16 +571,17 @@ impl Bar {
     }
 
     fn paint(&mut self) -> Result<()> {
-        let scroll = self.scrolled();
-        if self
-            .painter
-            .draw(self.song.as_ref(), &self.glow, scroll)
-            .is_err()
-        {
+        let is_playing = self.is_playing();
+        let motion = Motion {
+            glow: self.glow,
+            scroll: self.scrolled(),
+            progress: self.progress.map(|progress| progress.share(is_playing)),
+        };
+        if self.painter.draw(self.song.as_ref(), &motion).is_err() {
             // Windows can take the canvas away, so make a new one and retry.
             self.painter = Painter::new(self.window)?;
-            report(self.load_cover());
-            self.painter.draw(self.song.as_ref(), &self.glow, scroll)?;
+            report(self.load_song());
+            self.painter.draw(self.song.as_ref(), &motion)?;
         }
         Ok(())
     }
@@ -501,7 +638,11 @@ extern "system" fn handle_message(
                 LRESULT(0)
             }
             ICONS_MOVED => {
-                with_bar(|bar| place(bar.window, bar.taskbar));
+                with_bar(Bar::start_slide);
+                LRESULT(0)
+            }
+            SLIDE_ON => {
+                with_bar(Bar::slide_step);
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
@@ -512,13 +653,13 @@ extern "system" fn handle_message(
                 with_bar(Bar::mouse_left);
                 LRESULT(0)
             }
-            // `wparam` says which of our two timers went off.
+            // `wparam` says which of our timers went off.
             WM_TIMER => {
-                if wparam.0 == SCROLL_TIMER {
-                    with_bar(Bar::scroll_step);
-                } else {
-                    with_bar(Bar::fade);
-                }
+                with_bar(match wparam.0 {
+                    SCROLL_TIMER => Bar::scroll_step,
+                    PROGRESS_TIMER => Bar::progress_step,
+                    _ => Bar::fade,
+                });
                 LRESULT(0)
             }
             WM_LBUTTONDOWN | WM_RBUTTONDOWN => {

@@ -42,6 +42,8 @@ const TEXT: D2D1_COLOR_F = color(0xf2f1ee);
 const MUTED: D2D1_COLOR_F = color(0xa3a29f);
 // Shown in place of a missing cover.
 const PANEL: D2D1_COLOR_F = color(0x1d1e22);
+// The part of the progress line that hasn't played yet.
+const DIVIDER: D2D1_COLOR_F = color(0x44454b);
 
 const PADDING: f32 = 12.0;
 /// Extra space after each letter, as a share of the text size.
@@ -50,6 +52,9 @@ const LETTER_SPACING: f32 = 0.08;
 // The small brackets in the bar's corners.
 const CORNER_LENGTH: f32 = 6.0;
 const CORNER_GAP: f32 = 2.0;
+
+/// The gap between the progress line and the corner brackets.
+const PROGRESS_GAP: f32 = 5.0;
 
 // The album cover fits just inside the brackets.
 const COVER_GAP: f32 = 6.0;
@@ -62,7 +67,13 @@ const ARTIST_SIZE: f32 = 10.0;
 /// The space between the end of scrolling text and its next copy.
 const SCROLL_GAP: f32 = 40.0;
 
+/// How much room each button gets. All of it can be clicked.
 const BUTTON_WIDTH: f32 = 36.0;
+/// The solid block behind the button under the mouse. It's the same size as the
+/// cover, so it stays clear of the brackets and the progress line.
+const BLOCK_SIZE: f32 = COVER_SIZE;
+/// Space after the last button, so its block is as far from the edge as the cover.
+const BUTTONS_GAP: f32 = COVER_GAP - (BUTTON_WIDTH - BLOCK_SIZE) / 2.0;
 const ICON_SIZE: f32 = 12.0;
 const ICON_THICKNESS: f32 = 1.4;
 
@@ -72,6 +83,16 @@ pub enum Button {
     Previous,
     PlayPause,
     Next,
+}
+
+/// Everything on the bar that moves.
+pub struct Motion {
+    /// How lit up each button is, from 0 to 1.
+    pub glow: [f32; BUTTONS.len()],
+    /// How far the text has moved to the left, or 0 when it's still.
+    pub scroll: f32,
+    /// How much of the song has played, from 0 to 1.
+    pub progress: Option<f32>,
 }
 
 /// The buttons in order, from left to right.
@@ -121,6 +142,17 @@ fn mix(first: &D2D1_COLOR_F, second: &D2D1_COLOR_F, amount: f32) -> D2D1_COLOR_F
     }
 }
 
+/// One line of the song's text, worked out once so that drawing it is quick.
+struct PreparedLine {
+    /// Cut off with "..." if it's too long.
+    short: IDWriteTextLayout1,
+    /// All of it, for scrolling.
+    full: IDWriteTextLayout1,
+    /// How far it has to scroll to get back to where it started, or `None` if
+    /// it fits.
+    distance: Option<f32>,
+}
+
 /// Everything needed to draw on one window.
 pub struct Painter {
     window: HWND,
@@ -133,6 +165,9 @@ pub struct Painter {
     fonts: IDWriteFontCollection1,
     // Gives the icons' lines rounded ends, so their corners join neatly.
     round_ends: ID2D1StrokeStyle,
+    // The current song, ready to draw.
+    title: Option<PreparedLine>,
+    artist: Option<PreparedLine>,
     cover: Option<ID2D1Bitmap>,
     // The bar's size at 100% scaling, and how much bigger it really is.
     width: f32,
@@ -198,6 +233,8 @@ impl Painter {
                 writer,
                 fonts,
                 round_ends,
+                title: None,
+                artist: None,
                 cover: None,
                 width: area.right as f32 / scale,
                 height: area.bottom as f32 / scale,
@@ -206,20 +243,49 @@ impl Painter {
         }
     }
 
-    /// Prepares a new album cover, so it's ready each time we draw. `file` is
-    /// the image file's bytes, or empty if there's no cover.
-    pub fn set_cover(&mut self, file: &[u8]) -> Result<()> {
+    /// Gets a new song's text and cover ready. This is the slow part, so it's
+    /// done once per song instead of every time we draw.
+    pub fn set_song(&mut self, song: Option<&NowPlaying>) -> Result<()> {
+        self.title = None;
+        self.artist = None;
         self.cover = None;
-        if !file.is_empty() {
-            let size = (COVER_SIZE * self.scale).round() as u32;
-            self.cover = Some(cover::load(&self.canvas, file, size)?);
+        if let Some(song) = song {
+            self.title = Some(self.prepare_line(&song.title, TITLE_SIZE)?);
+            self.artist = Some(self.prepare_line(&song.artist, ARTIST_SIZE)?);
+            if !song.cover.is_empty() {
+                let size = (COVER_SIZE * self.scale).round() as u32;
+                self.cover = Some(cover::load(&self.canvas, &song.cover, size)?);
+            }
         }
         Ok(())
     }
 
+    fn prepare_line(&self, text: &str, size: f32) -> Result<PreparedLine> {
+        let room = self.buttons_left() - PADDING - TEXT_LEFT;
+        // Give it far more room than it needs, to find out its full width.
+        let full = self.lay_out(text, size, 10_000.0)?;
+        let mut measured = DWRITE_TEXT_METRICS::default();
+        unsafe { full.GetMetrics(&mut measured)? };
+        let width = measured.widthIncludingTrailingWhitespace;
+
+        Ok(PreparedLine {
+            short: self.lay_out(text, size, room)?,
+            full,
+            distance: (width > room).then_some(width + SCROLL_GAP),
+        })
+    }
+
+    /// How far the text has to scroll, or `None` if it all fits.
+    pub fn scroll_distance(&self) -> Option<f32> {
+        let title = self.title.as_ref()?.distance;
+        let artist = self.artist.as_ref()?.distance;
+        // Keep going until the longer one is done. `None` counts as the shortest.
+        if title > artist { title } else { artist }
+    }
+
     /// How far from the left the buttons start.
     fn buttons_left(&self) -> f32 {
-        self.width - BUTTON_WIDTH * BUTTONS.len() as f32
+        self.width - BUTTONS_GAP - BUTTON_WIDTH * BUTTONS.len() as f32
     }
 
     /// Works out which button is at this spot, if any. `x` is in real pixels.
@@ -233,16 +299,14 @@ impl Painter {
         BUTTONS.get(index).copied()
     }
 
-    /// Draws the whole bar. `song` is `None` when Spotify isn't open, and
-    /// `glow` is how lit up each button is, from 0 to 1. `scroll` is how far the
-    /// text has moved to the left, or 0 when it's still.
-    pub fn draw(&self, song: Option<&NowPlaying>, glow: &[f32; 3], scroll: f32) -> Result<()> {
+    /// Draws the whole bar. `song` is `None` when Spotify isn't open.
+    pub fn draw(&self, song: Option<&NowPlaying>, motion: &Motion) -> Result<()> {
         unsafe {
             self.canvas.BindDC(self.memory, &self.area)?;
             self.canvas.BeginDraw();
             self.canvas.Clear(Some(&BACKGROUND));
             let drawn = self.draw_corners().and_then(|_| match song {
-                Some(song) => self.draw_song(song, glow, scroll),
+                Some(song) => self.draw_song(song, motion),
                 None => {
                     self.draw_line("Spotify is closed", 12.0, PADDING, 12.0, self.width, &MUTED)
                 }
@@ -288,85 +352,94 @@ impl Painter {
         Ok(())
     }
 
-    fn draw_song(&self, song: &NowPlaying, glow: &[f32; 3], scroll: f32) -> Result<()> {
+    fn draw_song(&self, song: &NowPlaying, motion: &Motion) -> Result<()> {
         self.draw_cover()?;
+        if let Some(progress) = motion.progress {
+            self.draw_progress(progress)?;
+        }
 
         // The text goes between the cover and the buttons.
-        self.draw_scrolling(&song.title, TITLE_SIZE, 4.0, &TEXT, scroll)?;
-        self.draw_scrolling(&song.artist, ARTIST_SIZE, 21.0, &MUTED, scroll)?;
+        if let Some(title) = &self.title {
+            self.draw_prepared(title, 4.0, &TEXT, motion.scroll)?;
+        }
+        if let Some(artist) = &self.artist {
+            self.draw_prepared(artist, 21.0, &MUTED, motion.scroll)?;
+        }
 
         let right = self.buttons_left();
         let mut button_left = right;
-        for (button, glow) in BUTTONS.into_iter().zip(glow) {
+        for (button, glow) in BUTTONS.into_iter().zip(motion.glow) {
             let icon = match button {
                 Button::Previous => PREVIOUS_ICON,
                 Button::PlayPause if song.is_playing => PAUSE_ICON,
                 Button::PlayPause => PLAY_ICON,
                 Button::Next => NEXT_ICON,
             };
-            self.draw_button(icon, button_left, *glow)?;
+            self.draw_button(icon, button_left, glow)?;
             button_left += BUTTON_WIDTH;
         }
         Ok(())
     }
 
-    /// How far this song's text has to scroll to get back to where it started,
-    /// or `None` if it all fits.
-    pub fn scroll_distance(&self, song: &NowPlaying) -> Result<Option<f32>> {
-        let title = self.line_distance(&song.title, TITLE_SIZE)?;
-        let artist = self.line_distance(&song.artist, ARTIST_SIZE)?;
-        // Keep going until the longer one is done. `None` counts as the shortest.
-        Ok(if title > artist { title } else { artist })
-    }
-
-    /// The same, for one line of text.
-    fn line_distance(&self, text: &str, size: f32) -> Result<Option<f32>> {
-        let room = self.buttons_left() - PADDING - TEXT_LEFT;
-        let mut measured = DWRITE_TEXT_METRICS::default();
-        unsafe {
-            // Lay it out with far more room than it needs, to get its full width.
-            self.lay_out(text, size, 10_000.0)?
-                .GetMetrics(&mut measured)?;
-        }
-        let width = measured.widthIncludingTrailingWhitespace;
-        Ok((width > room).then_some(width + SCROLL_GAP))
-    }
-
     /// Draws a line of the song's text, partway through scrolling if it's too
     /// long. A second copy follows the first, so it runs smoothly back round.
-    fn draw_scrolling(
+    fn draw_prepared(
         &self,
-        text: &str,
-        size: f32,
+        line: &PreparedLine,
         top: f32,
         color: &D2D1_COLOR_F,
         scroll: f32,
     ) -> Result<()> {
-        let distance = self.line_distance(text, size)?.unwrap_or_default();
-        if scroll == 0.0 || scroll >= distance {
-            // It fits, hasn't started, or has already gone all the way round.
-            return self.draw_line(text, size, TEXT_LEFT, top, self.buttons_left(), color);
-        }
-
-        let layout = self.lay_out(text, size, 10_000.0)?;
-        // Only draw inside this area, so the text slides out of sight at the
-        // cover and the buttons instead of running over them.
-        let area = D2D_RECT_F {
-            left: TEXT_LEFT,
-            top: 0.0,
-            right: self.buttons_left() - PADDING,
-            bottom: self.height,
-        };
+        let distance = line.distance.unwrap_or_default();
         unsafe {
             let brush = self.canvas.CreateSolidColorBrush(color, None)?;
-            self.canvas
-                .PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
-            for x in [TEXT_LEFT - scroll, TEXT_LEFT - scroll + distance] {
+            let draw = |text: &IDWriteTextLayout1, x: f32| {
                 let position = Vector2 { x, y: top };
                 self.canvas
-                    .DrawTextLayout(position, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    .DrawTextLayout(position, text, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            };
+
+            if scroll == 0.0 || scroll >= distance {
+                // It fits, hasn't started, or has already gone all the way round.
+                draw(&line.short, TEXT_LEFT);
+                return Ok(());
             }
+
+            // Only draw inside this area, so the text slides out of sight at the
+            // cover and the buttons instead of running over them.
+            let area = D2D_RECT_F {
+                left: TEXT_LEFT,
+                top: 0.0,
+                right: self.buttons_left() - PADDING,
+                bottom: self.height,
+            };
+            self.canvas
+                .PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
+            draw(&line.full, TEXT_LEFT - scroll);
+            draw(&line.full, TEXT_LEFT - scroll + distance);
             self.canvas.PopAxisAlignedClip();
+        }
+        Ok(())
+    }
+
+    /// Draws the thin line between the two bottom brackets.
+    fn draw_progress(&self, progress: f32) -> Result<()> {
+        let left = CORNER_GAP + CORNER_LENGTH + PROGRESS_GAP;
+        let right = self.width - left;
+        let played = left + (right - left) * progress;
+        // Level with the bottom of the brackets.
+        let y = self.height - CORNER_GAP - 0.5;
+        unsafe {
+            for (color, from, to) in [(&DIVIDER, left, right), (&TEXT, left, played)] {
+                let brush = self.canvas.CreateSolidColorBrush(color, None)?;
+                self.canvas.DrawLine(
+                    Vector2 { x: from, y },
+                    Vector2 { x: to, y },
+                    &brush,
+                    1.0,
+                    None,
+                );
+            }
         }
         Ok(())
     }
@@ -397,11 +470,13 @@ impl Painter {
     fn draw_button(&self, icon: &[Line], left: f32, glow: f32) -> Result<()> {
         unsafe {
             if glow > 0.0 {
+                let block_left = left + (BUTTON_WIDTH - BLOCK_SIZE) / 2.0;
+                let block_top = (self.height - BLOCK_SIZE) / 2.0;
                 let block = D2D_RECT_F {
-                    left,
-                    top: 0.0,
-                    right: left + BUTTON_WIDTH,
-                    bottom: self.height,
+                    left: block_left,
+                    top: block_top,
+                    right: block_left + BLOCK_SIZE,
+                    bottom: block_top + BLOCK_SIZE,
                 };
                 // `a` is how solid the colour is, so the block fades in.
                 let color = D2D1_COLOR_F { a: glow, ..TEXT };

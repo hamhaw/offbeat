@@ -8,7 +8,9 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
-use windows::Foundation::{AsyncOperationCompletedHandler, IAsyncOperation, TypedEventHandler};
+use windows::Foundation::{
+    AsyncOperationCompletedHandler, DateTime, IAsyncOperation, TimeSpan, TypedEventHandler,
+};
 use windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties as SongDetails;
 pub use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
@@ -35,6 +37,29 @@ pub struct NowPlaying {
     pub is_playing: bool,
     /// The cover, as the bytes of an image file. Empty if there isn't one.
     pub cover: Vec<u8>,
+}
+
+/// How far through the song we were, the last time Spotify told us.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Progress {
+    position: TimeSpan,
+    length: TimeSpan,
+    updated: DateTime,
+}
+
+impl Progress {
+    /// How much of the song has played by now, from 0 to 1.
+    ///
+    /// Spotify only tells us every few seconds, so while it's playing we add on
+    /// the time that has passed since then.
+    pub fn share(&self, is_playing: bool) -> f32 {
+        let mut position = self.position;
+        if is_playing {
+            position += DateTime::now() - self.updated;
+        }
+        let share = position.ticks() as f32 / self.length.ticks() as f32;
+        share.clamp(0.0, 1.0)
+    }
 }
 
 /// Everything we can ask Spotify to do.
@@ -120,6 +145,29 @@ where
         Ok(())
     }))?;
     Ok(())
+}
+
+/// Runs `notify` whenever Spotify tells Windows how far through the song it is.
+pub fn on_progress_change<F>(session: &Session, notify: F) -> Result<()>
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+        notify();
+        Ok(())
+    }))?;
+    Ok(())
+}
+
+/// Reads how far through the song we are, or `None` if Spotify hasn't said.
+pub fn get_progress(session: &Session) -> Result<Option<Progress>> {
+    let timeline = session.GetTimelineProperties()?;
+    let progress = Progress {
+        position: timeline.Position()?,
+        length: timeline.EndTime()?,
+        updated: timeline.LastUpdatedTime()?,
+    };
+    Ok(progress.length.is_positive().then_some(progress))
 }
 
 /// Runs `notify` whenever an app starts or stops showing media, which is how we

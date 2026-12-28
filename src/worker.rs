@@ -6,7 +6,7 @@
 //
 // They only talk through two letterboxes (channels):
 //   jobs   the bar asks for something, such as "skip to the next song"
-//   news   this thread sends back the song, whenever it changes
+//   news   this thread sends back what it finds, whenever something changes
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
@@ -16,7 +16,8 @@ use windows::core::Result;
 
 use crate::app::report;
 use crate::media::{
-    Action, NowPlaying, find_spotify, get_now_playing, on_apps_change, on_song_change, send,
+    Action, NowPlaying, Progress, Session, find_spotify, get_now_playing, get_progress,
+    on_apps_change, on_progress_change, on_song_change, send,
 };
 
 /// How long to wait before trying again, and how many times to try.
@@ -26,15 +27,23 @@ const RETRIES: u32 = 3;
 enum Job {
     /// Look at what's playing.
     Look,
+    /// Look only at how far through the song we are, which is much quicker.
+    LookAtProgress,
     /// Ask Spotify to do something.
     Do(Action),
     Stop,
 }
 
+pub enum News {
+    /// The current song, or `None` if Spotify is closed.
+    Song(Option<NowPlaying>),
+    Progress(Option<Progress>),
+}
+
 /// The bar's end of the two letterboxes.
 pub struct Worker {
     jobs: Sender<Job>,
-    news: Receiver<Option<NowPlaying>>,
+    news: Receiver<News>,
 }
 
 impl Worker {
@@ -52,10 +61,9 @@ impl Worker {
         let _ = self.jobs.send(Job::Do(action));
     }
 
-    /// The latest song, if there's been news since last time. The song itself is
-    /// `None` when Spotify is closed, which is why there are two `Option`s.
-    pub fn latest(&self) -> Option<Option<NowPlaying>> {
-        self.news.try_iter().last()
+    /// Everything that has arrived since last time.
+    pub fn news(&self) -> Vec<News> {
+        self.news.try_iter().collect()
     }
 }
 
@@ -70,12 +78,21 @@ impl Drop for Worker {
 fn work(
     jobs: Sender<Job>,
     inbox: Receiver<Job>,
-    outbox: Sender<Option<NowPlaying>>,
+    outbox: Sender<News>,
     notify: impl Fn(),
 ) -> Result<()> {
     // When something changes in Spotify, give ourselves the job of looking.
+    let progress_jobs = jobs.clone();
     let look = move || {
         let _ = jobs.send(Job::Look);
+    };
+    let look_at_progress = move || {
+        let _ = progress_jobs.send(Job::LookAtProgress);
+    };
+    let tell_progress = |session: &Option<Session>| {
+        let progress = session.as_ref().and_then(|s| get_progress(s).ok()?);
+        let _ = outbox.send(News::Progress(progress));
+        notify();
     };
     // Never used again, but Windows stops telling us about apps if we let go.
     let _apps = on_apps_change(look.clone())?;
@@ -105,6 +122,7 @@ fn work(
         match job {
             Job::Stop => return Ok(()),
             Job::Do(action) => report(send(action)),
+            Job::LookAtProgress => tell_progress(&session),
             Job::Look => {
                 // Start listening to Spotify if it has just opened.
                 let found = find_spotify();
@@ -113,6 +131,7 @@ fn work(
                 {
                     if let Some(new_session) = &found {
                         report(on_song_change(new_session, look.clone()));
+                        report(on_progress_change(new_session, look_at_progress.clone()));
                     }
                     session = found;
                 }
@@ -124,7 +143,7 @@ fn work(
                         if last_song.as_ref() != Some(&song) {
                             retries = RETRIES;
                             last_song = Some(song.clone());
-                            let _ = outbox.send(song);
+                            let _ = outbox.send(News::Song(song));
                             notify();
                         }
                     }
@@ -136,6 +155,7 @@ fn work(
                 if is_complete {
                     retries = RETRIES;
                 }
+                tell_progress(&session);
             }
         }
     }
