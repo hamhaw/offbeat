@@ -6,12 +6,13 @@
 
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
-    ID2D1DCRenderTarget, ID2D1Factory,
+    D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory,
+    ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -42,6 +43,46 @@ const PADDING: f32 = 12.0;
 /// Extra space after each letter, as a share of the text size.
 const LETTER_SPACING: f32 = 0.08;
 
+// The small brackets in the bar's corners.
+const CORNER_LENGTH: f32 = 6.0;
+const CORNER_GAP: f32 = 2.0;
+
+const BUTTON_WIDTH: f32 = 36.0;
+const ICON_SIZE: f32 = 12.0;
+const ICON_THICKNESS: f32 = 1.4;
+
+/// The buttons on the bar.
+#[derive(Clone, Copy, PartialEq)] // lets us copy and compare them
+pub enum Button {
+    Previous,
+    PlayPause,
+    Next,
+}
+
+/// The buttons in order, from left to right.
+const BUTTONS: [Button; 3] = [Button::Previous, Button::PlayPause, Button::Next];
+
+// Each icon is a list of straight lines on a 12 by 12 grid, where 0, 0 is the
+// top left. One line is: from x, from y, to x, to y.
+type Line = [f32; 4];
+const PREVIOUS_ICON: &[Line] = &[
+    [1.5, 1.5, 1.5, 10.5],
+    [10.5, 1.5, 4.0, 6.0],
+    [4.0, 6.0, 10.5, 10.5],
+    [10.5, 10.5, 10.5, 1.5],
+];
+const PLAY_ICON: &[Line] = &[
+    [3.0, 1.0, 10.5, 6.0],
+    [10.5, 6.0, 3.0, 11.0],
+    [3.0, 11.0, 3.0, 1.0],
+];
+const PAUSE_ICON: &[Line] = &[[3.5, 1.5, 3.5, 10.5], [8.5, 1.5, 8.5, 10.5]];
+const NEXT_ICON: &[Line] = &[
+    [1.5, 1.5, 8.0, 6.0],
+    [8.0, 6.0, 1.5, 10.5],
+    [1.5, 10.5, 1.5, 1.5],
+    [10.5, 1.5, 10.5, 10.5],
+];
 /// Turns a web colour like 0xf2f1ee into what Direct2D wants: red, green and
 /// blue as numbers from 0 to 1.
 const fn color(hex: u32) -> D2D1_COLOR_F {
@@ -63,7 +104,12 @@ pub struct Painter {
     area: RECT,
     writer: IDWriteFactory5,
     fonts: IDWriteFontCollection1,
+    // Gives the icons' lines rounded ends, so their corners join neatly.
+    round_ends: ID2D1StrokeStyle,
+    // The bar's size at 100% scaling, and how much bigger it really is.
     width: f32,
+    height: f32,
+    scale: f32,
 }
 
 impl Painter {
@@ -104,8 +150,17 @@ impl Painter {
             let picture = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut pixels, None, 0)?;
             let memory = CreateCompatibleDC(None);
             SelectObject(memory, picture.into());
+
+            let ends = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                ..Default::default()
+            };
+            let round_ends = factory.CreateStrokeStyle(&ends, None)?;
+
             let writer: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let fonts = load_font(&writer)?;
+            let scale = dpi / 96.0;
             Ok(Painter {
                 window,
                 canvas,
@@ -114,28 +169,138 @@ impl Painter {
                 area,
                 writer,
                 fonts,
-                width: area.right as f32 * 96.0 / dpi,
+                round_ends,
+                width: area.right as f32 / scale,
+                height: area.bottom as f32 / scale,
+                scale,
             })
         }
     }
 
-    /// Draws the whole bar. `None` means Spotify isn't open.
-    pub fn draw(&self, song: Option<&NowPlaying>) -> Result<()> {
+    /// How far from the left the buttons start.
+    fn buttons_left(&self) -> f32 {
+        self.width - BUTTON_WIDTH * BUTTONS.len() as f32
+    }
+
+    /// Works out which button is at this spot, if any. `x` is in real pixels.
+    pub fn button_at(&self, x: i32) -> Option<Button> {
+        let from_first = x as f32 / self.scale - self.buttons_left();
+        if from_first < 0.0 {
+            return None; // over the text
+        }
+        // For example 50 / 36 is 1.4, which becomes 1: the second button.
+        let index = (from_first / BUTTON_WIDTH) as usize;
+        BUTTONS.get(index).copied()
+    }
+
+    /// Draws the whole bar. `song` is `None` when Spotify isn't open, and
+    /// `hovered` is the button under the mouse.
+    pub fn draw(&self, song: Option<&NowPlaying>, hovered: Option<Button>) -> Result<()> {
         unsafe {
             self.canvas.BindDC(self.memory, &self.area)?;
             self.canvas.BeginDraw();
             self.canvas.Clear(Some(&BACKGROUND));
-            let text = match song {
-                Some(song) => self
-                    .draw_line(&song.title, 12.0, 4.0, &TEXT)
-                    .and_then(|_| self.draw_line(&song.artist, 10.0, 21.0, &MUTED)),
-                None => self.draw_line("Spotify is closed", 12.0, 12.0, &MUTED),
-            };
-            // Always finish the drawing, even if some text failed.
+            let drawn = self.draw_corners().and_then(|_| match song {
+                Some(song) => self.draw_song(song, hovered),
+                None => self.draw_line("Spotify is closed", 12.0, 12.0, self.width, &MUTED),
+            });
+            // Always finish the drawing, even if part of it failed.
             self.canvas.EndDraw(None, None)?;
-            text?;
+            drawn?;
             self.show()
         }
+    }
+
+    /// Draws a small bracket in each corner of the bar.
+    fn draw_corners(&self) -> Result<()> {
+        // Lines are drawn around their middle, so half a pixel keeps them sharp.
+        let near = CORNER_GAP + 0.5;
+        unsafe {
+            let brush = self.canvas.CreateSolidColorBrush(&TEXT, None)?;
+            // `in_x` and `in_y` say which way is towards the middle of the bar.
+            for (x, in_x) in [(near, 1.0), (self.width - near, -1.0)] {
+                for (y, in_y) in [(near, 1.0), (self.height - near, -1.0)] {
+                    // Start slightly outside, so the two lines meet in a neat corner.
+                    let across = (x - 0.5 * in_x, x + CORNER_LENGTH * in_x);
+                    self.canvas.DrawLine(
+                        Vector2 { x: across.0, y },
+                        Vector2 { x: across.1, y },
+                        &brush,
+                        1.0,
+                        None,
+                    );
+                    self.canvas.DrawLine(
+                        Vector2 { x, y },
+                        Vector2 {
+                            x,
+                            y: y + CORNER_LENGTH * in_y,
+                        },
+                        &brush,
+                        1.0,
+                        None,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_song(&self, song: &NowPlaying, hovered: Option<Button>) -> Result<()> {
+        // The text has to stop where the buttons start.
+        let space = self.buttons_left();
+        self.draw_line(&song.title, 12.0, 4.0, space, &TEXT)?;
+        self.draw_line(&song.artist, 10.0, 21.0, space, &MUTED)?;
+
+        let mut left = space;
+        for button in BUTTONS {
+            let icon = match button {
+                Button::Previous => PREVIOUS_ICON,
+                Button::PlayPause if song.is_playing => PAUSE_ICON,
+                Button::PlayPause => PLAY_ICON,
+                Button::Next => NEXT_ICON,
+            };
+            self.draw_button(icon, left, hovered == Some(button))?;
+            left += BUTTON_WIDTH;
+        }
+        Ok(())
+    }
+
+    /// Draws one button: a plain icon, or a solid block when hovered.
+    fn draw_button(&self, icon: &[Line], left: f32, is_hovered: bool) -> Result<()> {
+        unsafe {
+            if is_hovered {
+                let block = D2D_RECT_F {
+                    left,
+                    top: 0.0,
+                    right: left + BUTTON_WIDTH,
+                    bottom: self.height,
+                };
+                let brush = self.canvas.CreateSolidColorBrush(&TEXT, None)?;
+                self.canvas.FillRectangle(&block, &brush);
+            }
+
+            let color = if is_hovered { &BACKGROUND } else { &TEXT };
+            let brush = self.canvas.CreateSolidColorBrush(color, None)?;
+            // Put the icon in the middle of the button.
+            let x = left + (BUTTON_WIDTH - ICON_SIZE) / 2.0;
+            let y = (self.height - ICON_SIZE) / 2.0;
+            for [from_x, from_y, to_x, to_y] in icon {
+                self.canvas.DrawLine(
+                    Vector2 {
+                        x: x + from_x,
+                        y: y + from_y,
+                    },
+                    Vector2 {
+                        x: x + to_x,
+                        y: y + to_y,
+                    },
+                    &brush,
+                    ICON_THICKNESS,
+                    &self.round_ends,
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Hands the finished picture to Windows.
@@ -165,8 +330,15 @@ impl Painter {
         }
     }
 
-    /// Draws one line of capitals, ending in "..." if it doesn't fit.
-    fn draw_line(&self, text: &str, size: f32, top: f32, color: &D2D1_COLOR_F) -> Result<()> {
+    /// Draws one line of capitals, ending in "..." if it doesn't fit in space.
+    fn draw_line(
+        &self,
+        text: &str,
+        size: f32,
+        top: f32,
+        space: f32,
+        color: &D2D1_COLOR_F,
+    ) -> Result<()> {
         // Windows wants text as a list of 16-bit numbers.
         let letters: Vec<u16> = text.to_uppercase().encode_utf16().collect();
         unsafe {
@@ -189,7 +361,7 @@ impl Painter {
 
             let layout: IDWriteTextLayout1 = self
                 .writer
-                .CreateTextLayout(&letters, &format, self.width - PADDING * 2.0, size * 1.5)?
+                .CreateTextLayout(&letters, &format, space - PADDING * 2.0, size * 1.5)?
                 .cast()?;
             let everything = DWRITE_TEXT_RANGE {
                 startPosition: 0,

@@ -12,25 +12,31 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
-    GWL_STYLE, GetMessageW, GetWindowRect, HWND_TOP, IDC_ARROW, LoadCursorW, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetParent,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_DESTROY, WM_RBUTTONUP, WNDCLASSW,
-    WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    GWL_STYLE, GetForegroundWindow, GetMessageW, GetWindowRect, HWND_TOP, IDC_ARROW, LoadCursorW,
+    MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SetForegroundWindow, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WM_APP, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result, w};
 
 use crate::media::{
-    NowPlaying, Session, SessionManager, find_spotify, get_now_playing, on_apps_change,
-    on_song_change,
+    Action, NowPlaying, Session, SessionManager, find_spotify, get_now_playing, on_apps_change,
+    on_song_change, send,
 };
-use crate::paint::Painter;
+use crate::paint::{Button, Painter};
 
 // Our own messages, sent when Spotify changes. Windows keeps the numbers from
 // WM_APP upwards free for apps to use.
 const SONG_CHANGED: u32 = WM_APP;
 const APPS_CHANGED: u32 = WM_APP + 1;
+
+// Windows' message for "the mouse has left".
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// What the bar remembers while it's open.
 struct Bar {
@@ -39,6 +45,10 @@ struct Bar {
     painter: Painter,
     song: Option<NowPlaying>,
     session: Option<Session>,
+    // The button under the mouse, if there is one.
+    hovered: Option<Button>,
+    // The window you were using before the mouse reached the bar.
+    last_used: HWND,
     // Never read, but Windows stops telling us about apps if we let go of it.
     _apps: SessionManager,
 }
@@ -102,6 +112,8 @@ pub fn show_bar() -> Result<()> {
             painter: Painter::new(window)?,
             song: None,
             session: None,
+            hovered: None,
+            last_used: HWND::default(),
             _apps: on_apps_change(notifier(window, APPS_CHANGED))?,
         };
         bar.connect()?;
@@ -170,11 +182,62 @@ impl Bar {
         Ok(())
     }
 
+    /// Finds the button at this spot. There are none while Spotify is closed.
+    fn button_at(&self, x: i32) -> Option<Button> {
+        self.song.as_ref()?;
+        self.painter.button_at(x)
+    }
+
+    /// Remembers which button the mouse is on, and redraws if that changed.
+    fn hover(&mut self, button: Option<Button>) -> Result<()> {
+        if button == self.hovered {
+            return Ok(());
+        }
+        self.hovered = button;
+        if button.is_some() {
+            // Ask Windows to tell us when the mouse leaves the bar.
+            let mut request = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.window,
+                ..Default::default()
+            };
+            unsafe { TrackMouseEvent(&mut request)? };
+        }
+        self.paint()
+    }
+
+    /// Notes which window you're using, so we can go back to it after a click.
+    fn remember_focus(&mut self) {
+        let current = unsafe { GetForegroundWindow() };
+        if !current.is_invalid() {
+            self.last_used = current;
+        }
+    }
+
+    /// Clicking the bar takes the keyboard away from the app you're using, so
+    /// this gives it back.
+    fn return_focus(&self) {
+        unsafe {
+            let _ = SetForegroundWindow(self.last_used);
+        }
+    }
+
+    /// Does what the button at this spot is for.
+    fn click(&mut self, x: i32) -> Result<()> {
+        match self.button_at(x) {
+            Some(Button::Previous) => send(Action::Previous),
+            Some(Button::PlayPause) => send(Action::Toggle),
+            Some(Button::Next) => send(Action::Next),
+            None => Ok(()),
+        }
+    }
+
     fn paint(&mut self) -> Result<()> {
-        if self.painter.draw(self.song.as_ref()).is_err() {
+        if self.painter.draw(self.song.as_ref(), self.hovered).is_err() {
             // Windows can take the canvas away, so make a new one and retry.
             self.painter = Painter::new(self.window)?;
-            self.painter.draw(self.song.as_ref())?;
+            self.painter.draw(self.song.as_ref(), self.hovered)?;
         }
         Ok(())
     }
@@ -201,6 +264,11 @@ fn with_bar(action: impl FnOnce(&mut Bar) -> Result<()>) {
     });
 }
 
+/// Windows packs the mouse's x and y into one number. x is the first 16 bits.
+fn mouse_x(lparam: LPARAM) -> i32 {
+    lparam.0 as i16 as i32
+}
+
 /// Windows calls this each time something happens to the bar.
 extern "system" fn handle_message(
     window: HWND,
@@ -218,6 +286,30 @@ extern "system" fn handle_message(
                 with_bar(Bar::connect);
                 LRESULT(0)
             }
+            WM_MOUSEMOVE => {
+                with_bar(|bar| {
+                    bar.remember_focus();
+                    bar.hover(bar.button_at(mouse_x(lparam)))
+                });
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                with_bar(|bar| bar.hover(None));
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+                with_bar(|bar| {
+                    bar.return_focus();
+                    Ok(())
+                });
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                with_bar(|bar| bar.click(mouse_x(lparam)));
+                LRESULT(0)
+            }
+            // Don't make the bar or the taskbar the active window when clicked.
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_RBUTTONUP => {
                 let _ = DestroyWindow(window);
                 LRESULT(0)
