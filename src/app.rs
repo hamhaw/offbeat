@@ -84,7 +84,7 @@ pub fn run() -> Result<()> {
 /// Prints the error if something failed, then carries on.
 pub fn report(result: Result<()>) {
     if let Err(error) = result {
-        eprintln!("Windows returned an error: {error}");
+        eprintln!("Something went wrong: {error}");
     }
 }
 
