@@ -10,6 +10,7 @@
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,14 +21,14 @@ use windows::Security::Cryptography::{BinaryStringEncoding, CryptographicBuffer}
 use windows::Storage::Streams::{IBuffer, UnicodeEncoding};
 use windows::Web::Http::Filters::HttpBaseProtocolFilter;
 use windows::Web::Http::{HttpClient, HttpMethod, HttpRequestMessage, HttpStringContent};
-use windows::Win32::Foundation::{E_FAIL, ERROR_NOT_FOUND};
+use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, ERROR_NOT_FOUND};
 use windows::Win32::Security::Credentials::{
     CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
     CredWriteW,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{Error, HSTRING, PCWSTR, PWSTR, Result, h, w};
+use windows::core::{Error, HRESULT, HSTRING, PCWSTR, PWSTR, Result, h, w};
 
 const SIGN_IN_PAGE: &str = "https://accounts.spotify.com/authorize";
 const KEY_PAGE: &str = "https://accounts.spotify.com/api/token";
@@ -37,6 +38,16 @@ const PLAYLISTS_PAGE: &str = "https://api.spotify.com/v1/me/playlists?limit=50";
 
 /// What we ask to be allowed to do: see your playlists, and play one.
 const PERMISSIONS: &str = "playlist-read-private user-modify-playback-state";
+
+/// Where Spotify sends your browser after you sign in: back to this PC. It has to
+/// be in your Spotify app's settings too.
+pub const ADDRESS: &str = "http://127.0.0.1:47821/callback";
+/// The number in that address. It's an unusual one, because popular ones like 8000
+/// are often taken by other programs.
+const PORT: u16 = 47821;
+
+/// The kind of error that means you have to sign in again.
+pub const ENDED: HRESULT = E_ACCESSDENIED;
 
 /// How long you have to finish signing in.
 const SIGN_IN_TIME: Duration = Duration::from_secs(300);
@@ -56,24 +67,21 @@ struct Account {
     key: String,
 }
 
-/// Signs in to Spotify. `client_id` can be empty if you've signed in before.
-pub fn connect(client_id: &str) -> Result<()> {
-    let client_id = if client_id.is_empty() {
-        saved_account()?.client_id
-    } else {
-        client_id.to_string()
-    };
-
-    // Port 0 means "any free one". Only this PC can reach 127.0.0.1.
-    let listener = TcpListener::bind("127.0.0.1:0")?;
+/// Signs in to Spotify, which takes until you've finished in your browser. It
+/// gives up if `stop` becomes true.
+pub fn connect(client_id: &str, stop: &AtomicBool) -> Result<()> {
+    // If something else is using ours, port 0 means "any free one". Spotify
+    // allows that, as long as the rest of the address is the same.
+    let listener =
+        TcpListener::bind(("127.0.0.1", PORT)).or_else(|_| TcpListener::bind("127.0.0.1:0"))?;
     let port = listener.local_addr()?.port();
-    let return_to = format!("http://127.0.0.1:{port}/callback");
+    let return_to = ADDRESS.replace(&PORT.to_string(), &port.to_string());
     let secret = random_text()?;
     // Spotify hands this back, which proves that the answer is for us.
     let state = random_text()?;
 
     let question = form(&[
-        ("client_id", &client_id),
+        ("client_id", client_id),
         ("response_type", "code"),
         ("redirect_uri", &return_to),
         ("scope", PERMISSIONS),
@@ -82,33 +90,55 @@ pub fn connect(client_id: &str) -> Result<()> {
         ("code_challenge", &scramble(&secret)?),
     ])?;
     open_browser(&format!("{SIGN_IN_PAGE}?{question}"))?;
-    println!("Sign in to Spotify in your browser. Waiting...");
-    let code = wait_for_code(&listener, &state)?;
+    let code = wait_for_code(&listener, &state, stop)?;
 
     let answer = ask_for_key(&[
         ("grant_type", "authorization_code"),
         ("code", &code),
         ("redirect_uri", &return_to),
-        ("client_id", &client_id),
+        ("client_id", client_id),
         ("code_verifier", &secret),
     ])?;
     let key = answer
         .GetNamedString(h!("refresh_token"))?
         .to_string_lossy();
-    save_account(&Account { client_id, key })?;
-    println!("Connected to Spotify.");
-    Ok(())
-}
-
-/// Prints the names of your playlists.
-pub fn show_playlists() -> Result<()> {
-    for name in get_playlists()? {
-        println!("{name}");
+    if stop.load(Ordering::Relaxed) {
+        return Err(problem("Signing in was cancelled."));
     }
-    Ok(())
+    let client_id = client_id.to_string();
+    save_account(&Account { client_id, key })
 }
 
-fn get_playlists() -> Result<Vec<String>> {
+/// Asks Spotify whether it knows this Client ID, without signing in.
+pub fn check_id(client_id: &str) -> Result<()> {
+    // The code is made up. Spotify looks at the ID first, so what it complains
+    // about tells us whether that part was right.
+    let (_, answer) = post(&[
+        ("grant_type", "authorization_code"),
+        ("code", "none"),
+        ("redirect_uri", ADDRESS),
+        ("client_id", client_id),
+        ("code_verifier", &random_text()?),
+    ])?;
+    let reason = answer.GetNamedString(h!("error")).unwrap_or_default();
+    if reason == "invalid_grant" {
+        Ok(())
+    } else if reason == "invalid_client" {
+        Err(problem(
+            "Spotify doesn't know that ID. Did you copy the secret?",
+        ))
+    } else {
+        Err(problem("Spotify couldn't check that ID. Try again."))
+    }
+}
+
+/// The Client ID you signed in with, or `None` if you haven't.
+pub fn saved_id() -> Option<String> {
+    saved_account().ok().map(|account| account.client_id)
+}
+
+/// Gets the names of all your playlists.
+pub fn get_playlists() -> Result<Vec<String>> {
     let key = short_key()?;
     let mut names = Vec::new();
     // Spotify sends 50 at a time, along with where to find the next 50.
@@ -154,7 +184,8 @@ fn short_key() -> Result<String> {
     Ok(answer.GetNamedString(h!("access_token"))?.to_string_lossy())
 }
 
-fn ask_for_key(details: &[(&str, &str)]) -> Result<JsonObject> {
+/// Sends a form to Spotify's page for keys.
+fn post(details: &[(&str, &str)]) -> Result<(bool, JsonObject)> {
     let page = Uri::CreateUri(&HSTRING::from(KEY_PAGE))?;
     let request = HttpRequestMessage::Create(&HttpMethod::Post()?, &page)?;
     request.SetContent(
@@ -164,14 +195,18 @@ fn ask_for_key(details: &[(&str, &str)]) -> Result<JsonObject> {
             h!("application/x-www-form-urlencoded"),
         )?,
     )?;
-    let (worked, answer) = send(&request)?;
+    send(&request)
+}
+
+fn ask_for_key(details: &[(&str, &str)]) -> Result<JsonObject> {
+    let (worked, answer) = post(details)?;
     if worked {
         return Ok(answer);
     }
     let reason = answer.GetNamedString(h!("error")).unwrap_or_default();
     if reason == "invalid_grant" {
         // It has run out, which happens every six months, or was cancelled.
-        return Err(problem("Your Spotify sign-in has ended. Connect again."));
+        return Err(Error::new(ENDED, "Your sign-in has ended. Sign in again."));
     }
     Err(problem(&format!(
         "Spotify refused to sign in: {}",
@@ -212,11 +247,11 @@ fn send(request: &HttpRequestMessage) -> Result<(bool, JsonObject)> {
 }
 
 /// Waits for Spotify to send your browser back to us, with a code.
-fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String> {
+fn wait_for_code(listener: &TcpListener, state: &str, stop: &AtomicBool) -> Result<String> {
     // Don't get stuck waiting, so that we can give up in the end.
     listener.set_nonblocking(true)?;
     let start = Instant::now();
-    while start.elapsed() < SIGN_IN_TIME {
+    while start.elapsed() < SIGN_IN_TIME && !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             // Browsers sometimes connect for other reasons, so keep going until
             // it's the visit we want.
@@ -229,7 +264,7 @@ fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String> {
             Err(error) => return Err(error.into()),
         }
     }
-    Err(problem("Nobody signed in, so I've stopped waiting."))
+    Err(problem("Nobody signed in, so this stopped waiting."))
 }
 
 /// Reads what a browser asked for. `None` means it wasn't Spotify's answer.
@@ -307,7 +342,7 @@ fn to_text(bytes: &IBuffer) -> Result<String> {
     Ok(text.replace('+', "-").replace('/', "_").replace('=', ""))
 }
 
-fn open_browser(page: &str) -> Result<()> {
+pub fn open_browser(page: &str) -> Result<()> {
     let page = HSTRING::from(page);
     let opened = unsafe { ShellExecuteW(None, w!("open"), &page, None, None, SW_SHOWNORMAL) };
     // For historical reasons, numbers up to 32 mean that it failed.
@@ -322,9 +357,7 @@ fn saved_account() -> Result<Account> {
     unsafe {
         if let Err(error) = CredReadW(ENTRY, CRED_TYPE_GENERIC, None, &mut found) {
             if error.code() == ERROR_NOT_FOUND.to_hresult() {
-                return Err(problem(
-                    "Not connected to Spotify yet. Use: cargo run -- connect <client id>",
-                ));
+                return Err(Error::new(ENDED, "Not connected to Spotify yet."));
             }
             return Err(error);
         }
@@ -384,6 +417,11 @@ mod tests {
     }
 
     #[test]
+    fn address_has_our_port() {
+        assert!(ADDRESS.contains(&format!(":{PORT}/")));
+    }
+
+    #[test]
     fn escapes_special_characters() {
         let text = form(&[("a", "x y&z"), ("b", "http://127.0.0.1:80/")]).unwrap();
         assert_eq!(text, "a=x%20y%26z&b=http%3A%2F%2F127.0.0.1%3A80%2F");
@@ -420,7 +458,12 @@ mod tests {
             assert!(visit("/callback?code=bad&state=wrong").contains("404"));
             assert!(visit("/callback?code=a%2Fb&state=right").contains("All done"));
         });
-        assert_eq!(wait_for_code(&listener, "right").unwrap(), "a/b");
+        assert_eq!(
+            wait_for_code(&listener, "right", &AtomicBool::new(false)).unwrap(),
+            "a/b"
+        );
+        // Once it's told to stop, it doesn't wait at all.
+        assert!(wait_for_code(&listener, "right", &AtomicBool::new(true)).is_err());
         browser.join().unwrap();
     }
 

@@ -32,6 +32,7 @@ use crate::buttons::{Button, FADE_SECONDS, fade_buttons};
 use crate::media::NowPlaying;
 use crate::paint::Motion;
 use crate::panel_paint::{PANEL_BUTTONS, PANEL_HEIGHT, PANEL_WIDTH, PanelPainter};
+use crate::setup::{self, Press};
 use crate::window::{
     FADE_TIMER_MS, PANEL_CHANGED, PANEL_DRAGGED, PANEL_PRESSED, WM_MOUSELEAVE, ask_about_leaving,
     mouse_x,
@@ -318,12 +319,26 @@ impl Panel {
             return self.drag_line(x);
         }
         self.point_at_line(self.painter.is_on_line(x, y))?;
+        self.point_at_setup(self.painter.press_at(x, y))?;
         self.hover(self.painter.button_at(x, y))
     }
 
     fn mouse_left(&mut self) -> Result<()> {
         self.point_at_line(false)?;
+        self.point_at_setup(None)?;
         self.hover(None)
+    }
+
+    /// Lights up the setup button under the mouse.
+    fn point_at_setup(&mut self, press: Option<Press>) -> Result<()> {
+        if press == self.painter.pointed {
+            return Ok(());
+        }
+        self.painter.pointed = press;
+        if press.is_some() {
+            ask_about_leaving(self.window)?;
+        }
+        self.tell_bar(PANEL_CHANGED, 0)
     }
 
     /// Shows or hides the marker on the progress line.
@@ -390,6 +405,9 @@ impl Panel {
     /// Slides the playlists out, or back in if they're already out.
     fn toggle_side(&mut self) -> Result<()> {
         self.painter.side_open = !self.painter.side_open;
+        if self.painter.side_open {
+            setup::opened(self.bar);
+        }
         // The button looks different now.
         self.tell_bar(PANEL_CHANGED, 0)?;
         self.animate()
@@ -398,6 +416,12 @@ impl Panel {
     /// Does what the button at this spot is for. If it's for Spotify, that means
     /// telling the bar, as that's what can talk to it.
     fn click(&mut self, x: i32, y: i32) -> Result<()> {
+        if let Some(press) = self.painter.press_at(x, y) {
+            setup::press(press, self.bar);
+            // The page may be different now, so there's nothing to light up.
+            self.painter.pointed = None;
+            return self.tell_bar(PANEL_CHANGED, 0);
+        }
         let pressed = self.painter.button_at(x, y);
         if pressed == Some(Button::Playlists) {
             return self.toggle_side();
@@ -423,7 +447,8 @@ impl Panel {
             WindowFromPoint(mouse)
         };
         // The bar decides for itself whether a click on it should close us.
-        if self.is_closing || pressed == self.window || pressed == self.bar {
+        let is_ours = pressed == self.window || pressed == self.bar;
+        if self.is_closing || is_ours || self.is_setting_up() {
             return Ok(());
         }
         self.close()
@@ -437,10 +462,16 @@ impl Panel {
         }
         // Clicking the bar takes our focus too, but the bar gives it back, and
         // decides for itself whether the click should close us.
-        if self.is_bar_pressed() {
+        if self.is_bar_pressed() || self.is_setting_up() {
             return Ok(());
         }
         self.close()
+    }
+
+    /// Whether the setup steps are showing. You need to read them while you're
+    /// using your browser, so the panel stays open for that.
+    fn is_setting_up(&self) -> bool {
+        self.painter.side_open && setup::is_busy()
     }
 
     /// Checks whether the mouse is pressing the bar right now.

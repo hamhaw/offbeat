@@ -1,0 +1,305 @@
+// Draws the setup steps. What they say is in setup.rs.
+//
+// Working out where text goes is the slow part, so that only happens when the
+// page changes. After that, drawing it is quick.
+
+use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
+use windows::core::Result;
+
+use crate::account::ADDRESS;
+use crate::canvas::{
+    BACKGROUND, Canvas, DANGER, DIVIDER, LINE_HEIGHT, MUTED, OUTLINE, Paragraph, TEXT, area, fade,
+};
+use crate::setup::{self, Part, Press};
+
+// Sizes at 100% display scaling.
+const LEFT: f32 = 16.0;
+const ROOM: f32 = 168.0;
+const HEADING_TOP: f32 = 21.0;
+const CONTENT_TOP: f32 = 56.0;
+const FOOTER_TOP: f32 = 360.0;
+const BUTTON_HEIGHT: f32 = 28.0;
+/// The space between a box and the text inside it.
+const BOX_GAP: f32 = 7.0;
+/// How far a step's text is from its number.
+const STEP_INDENT: f32 = 16.0;
+const STEPS: usize = 3;
+const STEP_BAR_GAP: f32 = 4.0;
+
+struct PlacedText {
+    text: Paragraph,
+    left: f32,
+    top: f32,
+    color: D2D1_COLOR_F,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Style {
+    /// A solid block, for the main thing to do.
+    Main,
+    Outlined,
+    /// Only text, with a line underneath.
+    Link,
+    /// Only text.
+    Plain,
+}
+
+struct PlacedButton {
+    press: Press,
+    style: Style,
+    space: D2D_RECT_F,
+    label: PlacedText,
+}
+
+/// One page, ready to draw.
+#[derive(Default)]
+pub struct SetupPainter {
+    version: Option<u32>,
+    texts: Vec<PlacedText>,
+    blocks: Vec<(D2D_RECT_F, D2D1_COLOR_F)>,
+    outlines: Vec<D2D_RECT_F>,
+    buttons: Vec<PlacedButton>,
+}
+
+impl SetupPainter {
+    /// Gets the current page ready, if it has changed since last time.
+    pub fn prepare(&mut self, canvas: &Canvas) -> Result<()> {
+        let version = setup::version();
+        if self.version == Some(version) {
+            return Ok(());
+        }
+        *self = SetupPainter::default();
+        let mut top = CONTENT_TOP;
+        for part in setup::parts() {
+            top += self.place(canvas, part, top)?;
+        }
+        self.version = Some(version);
+        Ok(())
+    }
+
+    /// Puts one part of the page at `top`, and says how much height it took.
+    fn place(&mut self, canvas: &Canvas, part: Part, top: f32) -> Result<f32> {
+        match part {
+            Part::Heading(left, right) => {
+                self.write(canvas, left, LEFT, HEADING_TOP, ROOM, MUTED)?;
+                let right = canvas.prepare_paragraph(right, ROOM, true)?;
+                self.texts.push(PlacedText {
+                    left: LEFT + ROOM - right.width,
+                    text: right,
+                    top: HEADING_TOP,
+                    color: MUTED,
+                });
+                Ok(0.0)
+            }
+            Part::Progress(reached) => {
+                let width = (ROOM + STEP_BAR_GAP) / STEPS as f32;
+                for step in 0..STEPS {
+                    let left = (LEFT + width * step as f32).round();
+                    let bar = area(left, top, (width - STEP_BAR_GAP).round(), 2.0);
+                    self.blocks
+                        .push((bar, if step < reached { TEXT } else { DIVIDER }));
+                }
+                Ok(14.0)
+            }
+            Part::Title(text) => self.write(canvas, &text, LEFT, top, ROOM, TEXT),
+            Part::Text(text) => self.write(canvas, &text, LEFT, top, ROOM, MUTED),
+            Part::Step(mark, text) => {
+                self.write(canvas, mark, LEFT, top, STEP_INDENT, TEXT)?;
+                let (left, room) = (LEFT + STEP_INDENT, ROOM - STEP_INDENT);
+                self.write(canvas, text, left, top, room, MUTED)
+            }
+            Part::Address => {
+                // Not in capitals, because it's something you copy.
+                let text = canvas.prepare_paragraph(ADDRESS, ROOM - BOX_GAP * 2.0, false)?;
+                let height = text.height + BOX_GAP * 2.0;
+                self.outlines.push(area(LEFT, top, ROOM, height));
+                self.texts.push(PlacedText {
+                    text,
+                    left: LEFT + BOX_GAP,
+                    top: top + BOX_GAP,
+                    color: TEXT,
+                });
+                Ok(height)
+            }
+            Part::Warning(text) => {
+                let room = ROOM - BOX_GAP * 2.0;
+                let (left, text_top) = (LEFT + BOX_GAP, top + BOX_GAP);
+                let height = self.write(canvas, text, left, text_top, room, TEXT)?;
+                let height = height + BOX_GAP * 2.0;
+                self.blocks.push((area(LEFT, top, ROOM, height), DANGER));
+                Ok(height)
+            }
+            Part::MainButton(text, press) => {
+                self.place_block(canvas, text, press, Style::Main, top)
+            }
+            Part::Button(text, press) => {
+                self.place_block(canvas, text, press, Style::Outlined, top)
+            }
+            Part::Link(text, press) => {
+                self.place_words(canvas, text, press, Style::Link, LEFT, top)?;
+                Ok(LINE_HEIGHT)
+            }
+            Part::Footer(left, right) => {
+                if let Some((text, press)) = left {
+                    self.place_words(canvas, text, press, Style::Plain, LEFT, FOOTER_TOP)?;
+                }
+                if let Some((text, press)) = right {
+                    let width = canvas.prepare_paragraph(text, ROOM, true)?.width;
+                    let left = LEFT + ROOM - width;
+                    self.place_words(canvas, text, press, Style::Plain, left, FOOTER_TOP)?;
+                    // This one moves you forwards, so it stands out more.
+                    if let Some(button) = self.buttons.last_mut() {
+                        button.label.color = TEXT;
+                    }
+                }
+                Ok(0.0)
+            }
+            Part::Space(height) => Ok(height),
+        }
+    }
+
+    /// Adds some text, and says how much height it took.
+    fn write(
+        &mut self,
+        canvas: &Canvas,
+        text: &str,
+        left: f32,
+        top: f32,
+        room: f32,
+        color: D2D1_COLOR_F,
+    ) -> Result<f32> {
+        let text = canvas.prepare_paragraph(text, room, true)?;
+        let height = text.height;
+        self.texts.push(PlacedText {
+            text,
+            left,
+            top,
+            color,
+        });
+        Ok(height)
+    }
+
+    /// Adds a button as wide as the page, with its text in the middle.
+    fn place_block(
+        &mut self,
+        canvas: &Canvas,
+        text: &str,
+        press: Press,
+        style: Style,
+        top: f32,
+    ) -> Result<f32> {
+        let text = canvas.prepare_paragraph(text, ROOM, true)?;
+        self.buttons.push(PlacedButton {
+            press,
+            style,
+            space: area(LEFT, top, ROOM, BUTTON_HEIGHT),
+            label: PlacedText {
+                left: (LEFT + (ROOM - text.width) / 2.0).round(),
+                top: top + (BUTTON_HEIGHT - LINE_HEIGHT) / 2.0,
+                text,
+                color: if style == Style::Main {
+                    BACKGROUND
+                } else {
+                    TEXT
+                },
+            },
+        });
+        Ok(BUTTON_HEIGHT)
+    }
+
+    /// Adds a button that's only text.
+    fn place_words(
+        &mut self,
+        canvas: &Canvas,
+        text: &str,
+        press: Press,
+        style: Style,
+        left: f32,
+        top: f32,
+    ) -> Result<()> {
+        let text = canvas.prepare_paragraph(text, ROOM, true)?;
+        self.buttons.push(PlacedButton {
+            press,
+            style,
+            space: area(left, top, text.width, LINE_HEIGHT),
+            label: PlacedText {
+                text,
+                left,
+                top,
+                color: MUTED,
+            },
+        });
+        Ok(())
+    }
+
+    /// Works out which button is at this place on the picture, if any.
+    pub fn press_at(&self, x: f32, y: f32) -> Option<Press> {
+        let button = self.buttons.iter().find(|button| {
+            let space = &button.space;
+            // Text on its own is small, so let it reach a little further.
+            let extra = match button.style {
+                Style::Main | Style::Outlined => 0.0,
+                Style::Link | Style::Plain => 5.0,
+            };
+            (space.left - extra..space.right + extra).contains(&x)
+                && (space.top - extra..space.bottom + extra).contains(&y)
+        });
+        button.map(|button| button.press)
+    }
+
+    /// Draws the page. `pointed` is the button under the mouse, and `solid` fades
+    /// everything, from 0 (invisible) to 1.
+    pub fn draw(&self, canvas: &Canvas, pointed: Option<Press>, solid: f32) -> Result<()> {
+        for (space, color) in &self.blocks {
+            canvas.fill(*space, fade(*color, solid))?;
+        }
+        for space in &self.outlines {
+            canvas.draw_outline(*space, fade(OUTLINE, solid))?;
+        }
+        for text in &self.texts {
+            draw_text(canvas, text, text.color, solid)?;
+        }
+        for button in &self.buttons {
+            self.draw_button(canvas, button, pointed == Some(button.press), solid)?;
+        }
+        Ok(())
+    }
+
+    fn draw_button(
+        &self,
+        canvas: &Canvas,
+        button: &PlacedButton,
+        is_pointed: bool,
+        solid: f32,
+    ) -> Result<()> {
+        let space = button.space;
+        let mut color = button.label.color;
+        match button.style {
+            // It's already lit up, so it dims a little instead.
+            Style::Main => {
+                let block = if is_pointed { MUTED } else { TEXT };
+                canvas.fill(space, fade(block, solid))?;
+            }
+            Style::Outlined if is_pointed => {
+                canvas.fill(space, fade(TEXT, solid))?;
+                color = BACKGROUND;
+            }
+            Style::Outlined => canvas.draw_outline(space, fade(OUTLINE, solid))?,
+            Style::Link | Style::Plain => {
+                if is_pointed {
+                    color = TEXT;
+                }
+                if is_pointed || button.style == Style::Link {
+                    let width = space.right - space.left;
+                    let line = area(space.left, space.bottom - 1.0, width, 1.0);
+                    canvas.fill(line, fade(color, solid))?;
+                }
+            }
+        }
+        draw_text(canvas, &button.label, color, solid)
+    }
+}
+
+fn draw_text(canvas: &Canvas, placed: &PlacedText, color: D2D1_COLOR_F, solid: f32) -> Result<()> {
+    canvas.draw_paragraph(&placed.text, placed.left, placed.top, fade(color, solid))
+}

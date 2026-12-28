@@ -8,9 +8,11 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::core::Result;
 
 use crate::buttons::{BLOCK_SIZE, Button, CLOSE_LIST_ICON, draw_button};
-use crate::canvas::{Canvas, MUTED, PreparedLine, Shape, TEXT, area, fade};
+use crate::canvas::{Canvas, MUTED, OUTLINE, PreparedLine, Shape, TEXT, area, fade};
 use crate::media::{NowPlaying, Played};
 use crate::paint::Motion;
+use crate::setup::{self, Press};
+use crate::setup_paint::SetupPainter;
 use crate::window::BAR_WIDTH;
 
 // Sizes at 100% display scaling. "Top" is counted from the top of the panel.
@@ -50,16 +52,6 @@ const BUTTONS_TOP: f32 = 352.0;
 /// last line up with the edges of the cover.
 const BUTTON_STEP: f32 = 43.0;
 
-const SETUP_TOP: f32 = 56.0;
-const SETUP_LINE_HEIGHT: f32 = 18.0;
-/// Shown until there's a Spotify developer app to get playlists with.
-const SETUP_MESSAGE: [&str; 4] = [
-    "Your playlists need a",
-    "free Spotify developer",
-    "app. Everything else",
-    "works without one.",
-];
-
 /// The panel's buttons: a row from left to right, then the one at the top.
 pub const PANEL_BUTTONS: [Button; 6] = [
     Button::Shuffle,
@@ -87,6 +79,8 @@ struct Look {
     on_line: bool,
     dragged: Option<f32>,
     side_open: bool,
+    setup_version: u32,
+    pointed: Option<Press>,
 }
 
 pub struct PanelPainter {
@@ -106,6 +100,9 @@ pub struct PanelPainter {
     pub side_open: bool,
     /// How far out they are so far, from 0 to 1.
     pub side: f32,
+    setup: SetupPainter,
+    /// The setup button under the mouse, if there is one.
+    pub pointed: Option<Press>,
     // How many real pixels are cut off the left of the picture.
     cut: i32,
     // What the picture shows now, or `None` if it needs drawing again.
@@ -126,6 +123,8 @@ impl PanelPainter {
             dragged: None,
             side_open: false,
             side: 0.0,
+            setup: SetupPainter::default(),
+            pointed: None,
             drawn: None,
         })
     }
@@ -188,11 +187,16 @@ impl PanelPainter {
             on_line: self.on_line,
             dragged: self.dragged,
             side_open: self.side_open,
+            setup_version: setup::version(),
+            pointed: self.pointed,
         };
         if motion.change.is_none() && self.drawn.as_ref() == Some(&look) {
             return Ok(false);
         }
 
+        if self.side > 0.0 {
+            self.setup.prepare(&self.canvas)?;
+        }
         self.canvas.draw(|| {
             self.draw_side()?;
             self.canvas
@@ -223,6 +227,7 @@ impl PanelPainter {
     /// every frame, so it only draws the strip that changes.
     pub fn slide_to(&mut self, side: f32) -> Result<()> {
         self.side = side;
+        self.setup.prepare(&self.canvas)?;
         let hidden = SIDE_WIDTH * (1.0 - self.eased_side());
         self.cut = (hidden * self.canvas.scale).round() as i32;
         let strip = area(0.0, 0.0, LEFT, self.canvas.height);
@@ -256,6 +261,15 @@ impl PanelPainter {
         None
     }
 
+    /// Works out which setup button is at this spot, once they've stopped moving.
+    pub fn press_at(&self, x: i32, y: i32) -> Option<Press> {
+        if self.side < 1.0 {
+            return None;
+        }
+        let (x, y) = self.on_picture(x, y);
+        self.setup.press_at(x, y)
+    }
+
     /// Checks whether this spot, in real pixels, is on the progress line.
     pub fn is_on_line(&self, x: i32, y: i32) -> bool {
         let (x, y) = self.on_picture(x, y);
@@ -274,8 +288,8 @@ impl PanelPainter {
             let (left, top) = place_of(index);
             let (mut icon, mut is_on) = (*icon, *is_on);
             if PANEL_BUTTONS[index] == Button::Playlists {
-                self.canvas
-                    .draw_outline(left, top, BLOCK_SIZE, BLOCK_SIZE)?;
+                let block = area(left, top, BLOCK_SIZE, BLOCK_SIZE);
+                self.canvas.draw_outline(block, OUTLINE)?;
                 if self.side_open {
                     (icon, is_on) = (CLOSE_LIST_ICON, true);
                 }
@@ -288,7 +302,7 @@ impl PanelPainter {
     }
 
     /// Draws the corners and the playlists' side, which are what move when it
-    /// slides. There's only a message there for now.
+    /// slides.
     fn draw_side(&self) -> Result<()> {
         let start = self.cut as f32 / self.canvas.scale;
         self.canvas.draw_corners(start, CORNER_GAP, CORNER_LENGTH)?;
@@ -296,18 +310,7 @@ impl PanelPainter {
         if solid == 0.0 {
             return Ok(());
         }
-        let write = |text: &str, top, color| {
-            let color = fade(color, solid);
-            self.canvas.draw_text(text, TEXT_SIZE, PADDING, top, color)
-        };
-        write("Playlists", HEADING_TOP, MUTED)?;
-        write("Not set up yet", SETUP_TOP, TEXT)?;
-        let mut top = SETUP_TOP;
-        for line in SETUP_MESSAGE {
-            top += SETUP_LINE_HEIGHT;
-            write(line, top, MUTED)?;
-        }
-        Ok(())
+        self.setup.draw(&self.canvas, self.pointed, solid)
     }
 
     /// Shows the picture with its top right corner at this spot, so the player

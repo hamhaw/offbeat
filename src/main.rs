@@ -7,12 +7,6 @@
 //
 // The other commands are play, toggle, next, previous, repeat and shuffle.
 //
-// Playlists need a Spotify developer app of your own:
-//
-//   cargo run -- connect <client id>    signs in to Spotify
-//   cargo run -- playlists              prints your playlists
-//   cargo run -- disconnect             forgets your sign-in
-//
 // This file reads the command. The other files are:
 //   app.rs       keeps the app running: the icon by the clock and its menu
 //   window.rs    the bar on the taskbar
@@ -23,6 +17,9 @@
 //   canvas.rs    the drawing tools they share
 //   cover.rs     gets the album cover ready to draw
 //   media.rs     talks to Spotify
+//   setup.rs     the steps for connecting to Spotify, in the panel
+//   setup_paint.rs   draws them
+//   clipboard.rs copies and pastes text
 //   account.rs   signs in to your Spotify account, for playlists
 //   worker.rs    waits for Spotify, so the bar doesn't have to
 //   startup.rs   the "Start with Windows" setting
@@ -35,11 +32,14 @@ mod account;
 mod app;
 mod buttons;
 mod canvas;
+mod clipboard;
 mod cover;
 mod media;
 mod paint;
 mod panel;
 mod panel_paint;
+mod setup;
+mod setup_paint;
 mod startup;
 mod window;
 mod worker;
@@ -65,9 +65,6 @@ fn main() {
         "previous" => send(Action::Previous),
         "repeat" => send(Action::Repeat),
         "shuffle" => send(Action::Shuffle),
-        "connect" => account::connect(&std::env::args().nth(2).unwrap_or_default()),
-        "playlists" => account::show_playlists(),
-        "disconnect" => account::disconnect(),
         // `_` matches anything not listed above.
         _ => {
             println!("I don't know the command: {command}");

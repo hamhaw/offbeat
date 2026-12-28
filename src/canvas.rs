@@ -19,9 +19,10 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
-    IDWriteFactory5, IDWriteFontCollection1, IDWriteTextLayout1,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_TEXT_METRICS,
+    DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory5,
+    IDWriteFontCollection1, IDWriteTextFormat, IDWriteTextLayout1,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -41,17 +42,25 @@ static FONT: &[u8] = include_bytes!("../assets/GeistMono-Medium.ttf");
 pub const BACKGROUND: D2D1_COLOR_F = color(0x121316);
 pub const TEXT: D2D1_COLOR_F = color(0xf2f1ee);
 pub const MUTED: D2D1_COLOR_F = color(0xa3a29f);
+/// The only colour in the app, for something you really shouldn't do.
+pub const DANGER: D2D1_COLOR_F = color(0xb3261e);
 // Shown in place of a missing cover.
 const PLACEHOLDER: D2D1_COLOR_F = color(0x1d1e22);
-const OUTLINE: D2D1_COLOR_F = color(0x6d6c69);
+pub const OUTLINE: D2D1_COLOR_F = color(0x6d6c69);
 // The part of the progress line that hasn't played yet.
-const DIVIDER: D2D1_COLOR_F = color(0x44454b);
+pub const DIVIDER: D2D1_COLOR_F = color(0x44454b);
 
 /// Extra space after each letter, as a share of the text size.
 const LETTER_SPACING: f32 = 0.08;
 /// The space between the end of scrolling text and its next copy.
 const SCROLL_GAP: f32 = 40.0;
 const ICON_THICKNESS: f32 = 1.4;
+
+/// The size of longer text, and from one of its lines to the next.
+const PARAGRAPH_SIZE: f32 = 11.0;
+pub const LINE_HEIGHT: f32 = 18.0;
+/// How far down each line the letters stand.
+const LETTERS_BOTTOM: f32 = 13.0;
 
 /// A list of points (x, y) joined by straight lines. If it ends where it began,
 /// all of its corners come out sharp.
@@ -105,6 +114,13 @@ pub struct PreparedLine {
     /// How far it has to scroll to get back to where it started, or `None` if
     /// it fits.
     pub distance: Option<f32>,
+}
+
+/// Text that carries on over as many lines as it needs.
+pub struct Paragraph {
+    layout: IDWriteTextLayout1,
+    pub width: f32,
+    pub height: f32,
 }
 
 /// The picture for one window, and the tools to draw it.
@@ -254,12 +270,14 @@ impl Canvas {
     }
 
     /// Draws a thin line around the inside of a rectangle.
-    pub fn draw_outline(&self, left: f32, top: f32, width: f32, height: f32) -> Result<()> {
-        for y in [top, top + height - 1.0] {
-            self.fill(area(left, y, width, 1.0), OUTLINE)?;
+    pub fn draw_outline(&self, space: D2D_RECT_F, color: D2D1_COLOR_F) -> Result<()> {
+        let (width, height) = (space.right - space.left, space.bottom - space.top);
+        for y in [space.top, space.bottom - 1.0] {
+            self.fill(area(space.left, y, width, 1.0), color)?;
         }
-        for x in [left, left + width - 1.0] {
-            self.fill(area(x, top, 1.0, height), OUTLINE)?;
+        // These leave the corners alone, or they'd be drawn twice.
+        for x in [space.left, space.right - 1.0] {
+            self.fill(area(x, space.top + 1.0, 1.0, height - 2.0), color)?;
         }
         Ok(())
     }
@@ -383,6 +401,53 @@ impl Canvas {
         })
     }
 
+    /// Gets longer text ready, starting a new line whenever `room` runs out.
+    pub fn prepare_paragraph(&self, text: &str, room: f32, capitals: bool) -> Result<Paragraph> {
+        let text = if capitals {
+            text.to_uppercase()
+        } else {
+            text.to_string()
+        };
+        let format = self.text_format(PARAGRAPH_SIZE)?;
+        unsafe {
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            format.SetLineSpacing(
+                DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                LINE_HEIGHT,
+                LETTERS_BOTTOM,
+            )?;
+        }
+        // Things you copy look more familiar without the extra space.
+        let spacing = if capitals {
+            PARAGRAPH_SIZE * LETTER_SPACING
+        } else {
+            0.0
+        };
+        let layout = self.place_letters(&text, &format, PARAGRAPH_SIZE, room, spacing)?;
+        let mut measured = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            layout.GetMetrics(&mut measured)?;
+            // Make room for every line, because anything outside gets hidden.
+            layout.SetMaxHeight(measured.height)?;
+        }
+        Ok(Paragraph {
+            layout,
+            // The space after the last letter doesn't count.
+            width: (measured.width - spacing).max(0.0),
+            height: measured.height,
+        })
+    }
+
+    pub fn draw_paragraph(
+        &self,
+        text: &Paragraph,
+        left: f32,
+        top: f32,
+        color: D2D1_COLOR_F,
+    ) -> Result<()> {
+        self.draw_layout(&text.layout, left, top, color)
+    }
+
     /// Draws a short piece of text that doesn't need to scroll.
     pub fn draw_text(
         &self,
@@ -430,18 +495,8 @@ impl Canvas {
     /// Works out where each letter goes, in capitals. Text that's wider than
     /// `room` gets cut off with "..." at the end.
     fn lay_out(&self, text: &str, size: f32, room: f32) -> Result<IDWriteTextLayout1> {
-        // Windows wants text as a list of 16-bit numbers.
-        let letters: Vec<u16> = text.to_uppercase().encode_utf16().collect();
+        let format = self.text_format(size)?;
         unsafe {
-            let format = self.writer.CreateTextFormat(
-                w!("Geist Mono"),
-                &self.fonts,
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                size,
-                w!("en-gb"),
-            )?;
             format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             let dots = self.writer.CreateEllipsisTrimmingSign(&format)?;
             let trimming = DWRITE_TRIMMING {
@@ -449,16 +504,51 @@ impl Canvas {
                 ..Default::default()
             };
             format.SetTrimming(&trimming, &dots)?;
+        }
+        self.place_letters(
+            &text.to_uppercase(),
+            &format,
+            size,
+            room,
+            size * LETTER_SPACING,
+        )
+    }
 
+    /// Our font, at this size.
+    fn text_format(&self, size: f32) -> Result<IDWriteTextFormat> {
+        unsafe {
+            self.writer.CreateTextFormat(
+                w!("Geist Mono"),
+                &self.fonts,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("en-gb"),
+            )
+        }
+    }
+
+    fn place_letters(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+        size: f32,
+        room: f32,
+        spacing: f32,
+    ) -> Result<IDWriteTextLayout1> {
+        // Windows wants text as a list of 16-bit numbers.
+        let letters: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
             let layout: IDWriteTextLayout1 = self
                 .writer
-                .CreateTextLayout(&letters, &format, room, size * 1.5)?
+                .CreateTextLayout(&letters, format, room, size * 1.5)?
                 .cast()?;
             let everything = DWRITE_TEXT_RANGE {
                 startPosition: 0,
                 length: letters.len() as u32,
             };
-            layout.SetCharacterSpacing(0.0, size * LETTER_SPACING, 0.0, everything)?;
+            layout.SetCharacterSpacing(0.0, spacing, 0.0, everything)?;
             Ok(layout)
         }
     }

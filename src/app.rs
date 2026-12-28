@@ -22,6 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, Result, w};
 
+use crate::account;
+use crate::setup;
 use crate::startup;
 use crate::window::{close_bar, open_bar};
 
@@ -34,6 +36,7 @@ static ICON: &[u8] = include_bytes!("../assets/tray.png");
 // Numbers we give the menu's choices, so we can tell which was picked.
 const START_WITH_WINDOWS: usize = 1;
 const QUIT: usize = 2;
+const DISCONNECT: usize = 3;
 
 /// Runs the app until you choose Quit.
 pub fn run() -> Result<()> {
@@ -150,6 +153,9 @@ fn open_menu(window: HWND) -> Result<()> {
         if GetForegroundWindow() == window {
             let _ = SetForegroundWindow(last_used);
         }
+        if picked == DISCONNECT {
+            report(setup::disconnect());
+        }
         if picked == QUIT {
             DestroyWindow(window)?;
         }
@@ -169,6 +175,9 @@ fn show_menu(window: HWND, position: POINT) -> Result<usize> {
         };
         let menu = CreatePopupMenu()?;
         AppendMenuW(menu, tick, START_WITH_WINDOWS, w!("Start with Windows"))?;
+        if account::saved_id().is_some() {
+            AppendMenuW(menu, MF_STRING, DISCONNECT, w!("Disconnect Spotify"))?;
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
         AppendMenuW(menu, MF_STRING, QUIT, w!("Quit"))?;
 

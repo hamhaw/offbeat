@@ -34,6 +34,7 @@ use crate::media::{Action, NowPlaying, Progress};
 use crate::paint::{BUTTONS, Change, Motion, Painter};
 use crate::panel;
 use crate::panel_paint::PANEL_BUTTONS;
+use crate::setup;
 use crate::worker::{News, Worker};
 
 // Our own message, sent when the worker has news about the song. Windows keeps
@@ -47,6 +48,8 @@ pub const PANEL_PRESSED: u32 = WM_APP + 3;
 pub const PANEL_CHANGED: u32 = WM_APP + 4;
 // Or its progress line was dragged to a new place.
 pub const PANEL_DRAGGED: u32 = WM_APP + 5;
+// There's news about your Spotify account.
+pub const ACCOUNT_NEWS: u32 = WM_APP + 6;
 
 // Windows' message for "the mouse has left".
 pub const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -730,7 +733,7 @@ fn is_fullscreen() -> bool {
 
 /// Makes a function that sends `message` to the bar. The worker runs it on its own
 /// thread, and Windows passes the message safely to the one that draws.
-fn notifier(window: HWND, message: u32) -> impl Fn() + Send + 'static {
+pub fn notifier(window: HWND, message: u32) -> impl Fn() + Send + 'static {
     let address = window.0 as isize;
     move || unsafe {
         let window = HWND(address as *mut _);
@@ -797,6 +800,11 @@ extern "system" fn handle_message(
             PANEL_DRAGGED => {
                 // Turns the number back into what the panel's `drop_line` sent.
                 with_bar(|bar| bar.jump(f32::from_bits(wparam.0 as u32)));
+                LRESULT(0)
+            }
+            ACCOUNT_NEWS => {
+                setup::receive(window);
+                with_bar(Bar::paint);
                 LRESULT(0)
             }
             PANEL_CHANGED => {
