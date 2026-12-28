@@ -178,7 +178,7 @@ impl Painter {
                 Some(song) => self.draw_song(song, motion),
                 None => self
                     .canvas
-                    .draw_text("Spotify is closed", 12.0, PADDING, 12.0, MUTED),
+                    .draw_text("Nothing playing", 12.0, PADDING, 12.0, MUTED),
             }
         })?;
         self.canvas.show(None, 1.0, 0)

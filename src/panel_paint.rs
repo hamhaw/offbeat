@@ -7,10 +7,14 @@ use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::core::Result;
 
-use crate::buttons::{BLOCK_SIZE, Button, CLOSE_LIST_ICON, draw_button};
-use crate::canvas::{Canvas, MUTED, OUTLINE, PreparedLine, Shape, TEXT, area, fade};
+use crate::buttons::{BLOCK_SIZE, Button, CLOSE_LIST_ICON, OPEN_LIST_ICON, draw_button};
+use crate::canvas::{
+    BACKGROUND, Canvas, LINE_HEIGHT, MUTED, OUTLINE, PreparedLine, Shape, TEXT, area, fade,
+};
 use crate::media::{NowPlaying, Played};
 use crate::paint::Motion;
+use crate::playlists;
+use crate::playlists_paint::{ListPainter, Pointed};
 use crate::setup::{self, Press};
 use crate::setup_paint::SetupPainter;
 use crate::window::BAR_WIDTH;
@@ -52,6 +56,9 @@ const BUTTONS_TOP: f32 = 352.0;
 /// last line up with the edges of the cover.
 const BUTTON_STEP: f32 = 43.0;
 
+/// The button that opens Spotify, which shows while nothing is playing.
+const OPEN_TOP: f32 = 124.0;
+
 /// The panel's buttons: a row from left to right, then the one at the top.
 pub const PANEL_BUTTONS: [Button; 6] = [
     Button::Shuffle,
@@ -80,6 +87,7 @@ struct Look {
     dragged: Option<f32>,
     side_open: bool,
     setup_version: u32,
+    list_version: u32,
     pointed: Option<Press>,
 }
 
@@ -103,6 +111,9 @@ pub struct PanelPainter {
     setup: SetupPainter,
     /// The setup button under the mouse, if there is one.
     pub pointed: Option<Press>,
+    pub list: ListPainter,
+    /// Where the mouse is in the window, if it's there.
+    pub mouse: Option<(i32, i32)>,
     // How many real pixels are cut off the left of the picture.
     cut: i32,
     // What the picture shows now, or `None` if it needs drawing again.
@@ -125,14 +136,22 @@ impl PanelPainter {
             side: 0.0,
             setup: SetupPainter::default(),
             pointed: None,
+            list: ListPainter::default(),
+            mouse: None,
             drawn: None,
         })
     }
 
-    /// Gets a new song's text, cover and buttons ready.
-    pub fn set_song(&mut self, song: &NowPlaying) -> Result<()> {
+    /// Gets a new song's text, cover and buttons ready. `None` means nothing is
+    /// playing, which is also what we hear when Spotify is closed.
+    pub fn set_song(&mut self, song: Option<&NowPlaying>) -> Result<()> {
         self.drawn = None;
         self.buttons.clear();
+        let Some(song) = song else {
+            self.current = None;
+            self.dragged = None;
+            return Ok(());
+        };
         for button in PANEL_BUTTONS {
             self.buttons.push((button.icon(song), button.is_on(song)));
         }
@@ -188,6 +207,7 @@ impl PanelPainter {
             dragged: self.dragged,
             side_open: self.side_open,
             setup_version: setup::version(),
+            list_version: playlists::version(),
             pointed: self.pointed,
         };
         if motion.change.is_none() && self.drawn.as_ref() == Some(&look) {
@@ -195,12 +215,16 @@ impl PanelPainter {
         }
 
         if self.side > 0.0 {
-            self.setup.prepare(&self.canvas)?;
+            self.prepare_side()?;
         }
         self.canvas.draw(|| {
             self.draw_side()?;
             self.canvas
                 .draw_text_right("Now playing", TEXT_SIZE, RIGHT, HEADING_TOP, MUTED)?;
+            self.draw_list_button()?;
+            if !self.has_song() {
+                return self.draw_no_song();
+            }
             if let Some(played) = &motion.progress {
                 self.draw_progress(played)?;
             }
@@ -227,11 +251,50 @@ impl PanelPainter {
     /// every frame, so it only draws the strip that changes.
     pub fn slide_to(&mut self, side: f32) -> Result<()> {
         self.side = side;
-        self.setup.prepare(&self.canvas)?;
         let hidden = SIDE_WIDTH * (1.0 - self.eased_side());
         self.cut = (hidden * self.canvas.scale).round() as i32;
+        self.redraw_side()
+    }
+
+    /// Draws only the playlists' side again, and leaves the player as it is.
+    pub fn redraw_side(&mut self) -> Result<()> {
+        self.prepare_side()?;
         let strip = area(0.0, 0.0, LEFT, self.canvas.height);
         self.canvas.draw_part(strip, || self.draw_side())
+    }
+
+    fn prepare_side(&mut self) -> Result<()> {
+        if setup::shows_list() {
+            self.list.prepare(&self.canvas)
+        } else {
+            self.setup.prepare(&self.canvas)
+        }
+    }
+
+    /// Works out which playlist is under the mouse, if any.
+    pub fn row_under_mouse(&self) -> Option<Pointed> {
+        let (x, y) = self.mouse?;
+        let (x, y) = self.on_list(x, y)?;
+        self.list.at(x, y)
+    }
+
+    /// Turns a spot in the window into a place on the list, or `None` if it's
+    /// somewhere else or the list isn't showing.
+    pub fn on_list(&self, x: i32, y: i32) -> Option<(f32, f32)> {
+        let (x, y) = self.on_picture(x, y);
+        let is_showing = self.side == 1.0 && setup::shows_list();
+        (is_showing && ListPainter::is_on_list(x, y)).then_some((x, y))
+    }
+
+    /// Checks whether this spot is on the list's scrollbar.
+    pub fn is_on_bar(&self, x: i32, y: i32) -> bool {
+        self.on_list(x, y)
+            .is_some_and(|(x, y)| ListPainter::is_on_bar(x, y))
+    }
+
+    /// How far down the picture this is. It can be past the ends.
+    pub fn height_at(&self, y: i32) -> f32 {
+        self.on_picture(0, y).1
     }
 
     /// Starts quickly and slows down towards the end, like the other slides.
@@ -254,6 +317,10 @@ impl PanelPainter {
         let reach = -extra..BLOCK_SIZE + extra;
         for (index, button) in PANEL_BUTTONS.iter().enumerate() {
             let (left, top) = place_of(index);
+            // Without a song, there's nothing for the others to do.
+            if !self.has_song() && *button != Button::Playlists {
+                continue;
+            }
             if reach.contains(&(x - left)) && reach.contains(&(y - top)) {
                 return Some(*button);
             }
@@ -263,7 +330,7 @@ impl PanelPainter {
 
     /// Works out which setup button is at this spot, once they've stopped moving.
     pub fn press_at(&self, x: i32, y: i32) -> Option<Press> {
-        if self.side < 1.0 {
+        if self.side < 1.0 || setup::shows_list() {
             return None;
         }
         let (x, y) = self.on_picture(x, y);
@@ -273,7 +340,7 @@ impl PanelPainter {
     /// Checks whether this spot, in real pixels, is on the progress line.
     pub fn is_on_line(&self, x: i32, y: i32) -> bool {
         let (x, y) = self.on_picture(x, y);
-        (LEFT..=RIGHT).contains(&x) && (y - PROGRESS_TOP).abs() <= PROGRESS_REACH
+        self.has_song() && (LEFT..=RIGHT).contains(&x) && (y - PROGRESS_TOP).abs() <= PROGRESS_REACH
     }
 
     /// How far along the line this is, from 0 to 1. Going past an end counts as
@@ -283,19 +350,60 @@ impl PanelPainter {
         ((x - LEFT) / ROOM).clamp(0.0, 1.0)
     }
 
+    fn has_song(&self) -> bool {
+        !self.buttons.is_empty()
+    }
+
+    /// Checks whether this spot is on the button that opens Spotify.
+    pub fn is_on_open(&self, x: i32, y: i32) -> bool {
+        let (x, y) = self.on_picture(x, y);
+        let is_inside = (LEFT..=RIGHT).contains(&x) && (0.0..BLOCK_SIZE).contains(&(y - OPEN_TOP));
+        is_inside && !self.has_song()
+    }
+
+    /// Draws what goes in the song's place while nothing is playing.
+    fn draw_no_song(&self) -> Result<()> {
+        let canvas = &self.canvas;
+        let words = if setup::is_connected() {
+            "Open Spotify, or pick a playlist to start it"
+        } else {
+            "Open Spotify and play a song to see it here"
+        };
+        let title = canvas.prepare_paragraph("Nothing playing", ROOM, true)?;
+        canvas.draw_paragraph(&title, LEFT, COVER_TOP, TEXT)?;
+        let words = canvas.prepare_paragraph(words, ROOM, true)?;
+        canvas.draw_paragraph(&words, LEFT, COVER_TOP + LINE_HEIGHT, MUTED)?;
+
+        canvas.fill(area(LEFT, OPEN_TOP, ROOM, BLOCK_SIZE), TEXT)?;
+        let label = canvas.prepare_paragraph("Open Spotify", ROOM, true)?;
+        let left = (LEFT + (ROOM - label.width) / 2.0).round();
+        let top = OPEN_TOP + (BLOCK_SIZE - LINE_HEIGHT) / 2.0;
+        canvas.draw_paragraph(&label, left, top, BACKGROUND)
+    }
+
+    /// Draws the button that slides the playlists out. It's always there.
+    fn draw_list_button(&self) -> Result<()> {
+        let index = PANEL_BUTTONS.len() - 1;
+        let (left, top) = place_of(index);
+        let block = area(left, top, BLOCK_SIZE, BLOCK_SIZE);
+        self.canvas.draw_outline(block, OUTLINE)?;
+        // It stays fully lit while they're out.
+        let (icon, glow) = if self.side_open {
+            (CLOSE_LIST_ICON, 1.0)
+        } else {
+            (OPEN_LIST_ICON, self.glow[index])
+        };
+        draw_button(&self.canvas, icon, left, top, glow)
+    }
+
     fn draw_buttons(&self) -> Result<()> {
         for (index, (icon, is_on)) in self.buttons.iter().enumerate() {
-            let (left, top) = place_of(index);
-            let (mut icon, mut is_on) = (*icon, *is_on);
             if PANEL_BUTTONS[index] == Button::Playlists {
-                let block = area(left, top, BLOCK_SIZE, BLOCK_SIZE);
-                self.canvas.draw_outline(block, OUTLINE)?;
-                if self.side_open {
-                    (icon, is_on) = (CLOSE_LIST_ICON, true);
-                }
+                continue; // already drawn
             }
+            let (left, top) = place_of(index);
             // One that's switched on stays fully lit.
-            let glow = if is_on { 1.0 } else { self.glow[index] };
+            let glow = if *is_on { 1.0 } else { self.glow[index] };
             draw_button(&self.canvas, icon, left, top, glow)?;
         }
         Ok(())
@@ -309,6 +417,10 @@ impl PanelPainter {
         let solid = self.eased_side();
         if solid == 0.0 {
             return Ok(());
+        }
+        if setup::shows_list() {
+            let row = self.row_under_mouse();
+            return self.list.draw(&self.canvas, row, solid);
         }
         self.setup.draw(&self.canvas, self.pointed, solid)
     }

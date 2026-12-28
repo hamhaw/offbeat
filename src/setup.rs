@@ -12,9 +12,10 @@ use std::thread;
 use windows::Win32::Foundation::{E_FAIL, HWND};
 use windows::core::{Error, Result};
 
-use crate::account::{self, ADDRESS};
+use crate::account::{self, ADDRESS, Playlist};
 use crate::app::report;
 use crate::clipboard;
+use crate::playlists;
 use crate::window::{ACCOUNT_NEWS, notifier};
 
 /// Where you make your own Spotify app.
@@ -71,7 +72,7 @@ enum News {
     Copied,
     IdWorks(String),
     SignedIn,
-    Playlists(usize),
+    Playlists(Vec<Playlist>),
     /// `ended` means that you have to sign in again.
     Failed {
         ended: bool,
@@ -86,6 +87,7 @@ struct Setup {
     message: String,
     copied: bool,
     is_checking: bool,
+    // How many playlists we found, once they've loaded.
     playlists: Option<usize>,
     // Tells the work we started last to give up.
     stop: Arc<AtomicBool>,
@@ -111,6 +113,28 @@ pub fn parts() -> Vec<Part> {
 /// you can read the steps while you're using your browser.
 pub fn is_busy() -> bool {
     SETUP.with_borrow(|setup| !matches!(setup.page, Page::Start | Page::Connected))
+}
+
+/// Whether you've signed in to Spotify.
+pub fn is_connected() -> bool {
+    SETUP.with_borrow(|setup| setup.page == Page::Connected)
+}
+
+/// Whether your playlists are here, so they show instead of a page.
+pub fn shows_list() -> bool {
+    SETUP.with_borrow(|setup| {
+        setup.page == Page::Connected && setup.playlists.is_some_and(|count| count > 0)
+    })
+}
+
+/// Goes back to the Sign in button, for when Spotify wants you to sign in again.
+pub fn sign_in_again(message: String) {
+    SETUP.with_borrow_mut(|setup| {
+        setup.version += 1;
+        setup.go_to(Page::SignIn);
+        setup.playlists = None;
+        setup.message = message;
+    });
 }
 
 /// Does what a button is for. `bar` hears about it when there's news.
@@ -141,6 +165,7 @@ pub fn receive(bar: HWND) {
 /// Forgets your sign-in, and goes back to the start.
 pub fn disconnect() -> Result<()> {
     account::disconnect()?;
+    playlists::clear();
     SETUP.with_borrow_mut(|setup| {
         setup.stop.store(true, Ordering::Relaxed);
         let version = setup.version + 1;
@@ -211,10 +236,7 @@ impl Setup {
             }
             Press::LoadPlaylists => {
                 self.go_to(Page::Connected);
-                self.start(bar, |_| {
-                    let names = account::get_playlists()?;
-                    Ok(News::Playlists(names.len()))
-                });
+                self.start(bar, |_| account::get_playlists().map(News::Playlists));
             }
         }
     }
@@ -252,7 +274,10 @@ impl Setup {
                 self.go_to(Page::SignIn);
             }
             News::SignedIn => self.press(Press::LoadPlaylists, bar),
-            News::Playlists(count) => self.playlists = Some(count),
+            News::Playlists(list) => {
+                self.playlists = Some(list.len());
+                playlists::fill(list, bar);
+            }
             News::Failed { ended, message } => {
                 // Both of these mean that you need the Sign in button again.
                 if ended || self.page == Page::Waiting {
@@ -347,6 +372,7 @@ impl Setup {
                     title("Sign in"),
                     text("Spotify will ask if this app can:"),
                     Part::Step("-", "See your playlists"),
+                    Part::Step("-", "See your devices"),
                     Part::Step("-", "Control playback"),
                     Part::Space(16.0),
                     Part::MainButton("Sign in", Press::SignIn),
@@ -373,8 +399,8 @@ impl Setup {
                     parts.push(text(&self.message));
                     parts.push(Part::Space(16.0));
                     parts.push(Part::MainButton("Try again", Press::LoadPlaylists));
-                } else if let Some(count) = self.playlists {
-                    parts.push(text(&format!("Found {count} playlists. Picking one here comes next.")));
+                } else if self.playlists == Some(0) {
+                    parts.push(text("You don't have any playlists yet."));
                 } else {
                     parts.push(text("Loading your playlists"));
                 }

@@ -8,11 +8,11 @@ use std::cell::OnceCell;
 
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
     D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
     ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory,
@@ -44,8 +44,9 @@ pub const TEXT: D2D1_COLOR_F = color(0xf2f1ee);
 pub const MUTED: D2D1_COLOR_F = color(0xa3a29f);
 /// The only colour in the app, for something you really shouldn't do.
 pub const DANGER: D2D1_COLOR_F = color(0xb3261e);
-// Shown in place of a missing cover.
-const PLACEHOLDER: D2D1_COLOR_F = color(0x1d1e22);
+/// A little lighter than the background. Shown in place of a missing cover, and
+/// behind the playlist under the mouse.
+pub const RAISED: D2D1_COLOR_F = color(0x1d1e22);
 pub const OUTLINE: D2D1_COLOR_F = color(0x6d6c69);
 // The part of the progress line that hasn't played yet.
 pub const DIVIDER: D2D1_COLOR_F = color(0x44454b);
@@ -323,14 +324,36 @@ impl Canvas {
         solid: f32,
     ) -> Result<()> {
         let Some(cover) = cover else {
-            return self.fill(square, fade(PLACEHOLDER, solid));
+            return self.fill(square, fade(RAISED, solid));
         };
+        self.draw_bitmap(cover, square, solid);
+        Ok(())
+    }
+
+    pub fn draw_bitmap(&self, bitmap: &ID2D1Bitmap, square: D2D_RECT_F, solid: f32) {
         let smooth = D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
         unsafe {
             self.target
-                .DrawBitmap(cover, Some(&square), solid, smooth, None);
+                .DrawBitmap(bitmap, Some(&square), solid, smooth, None);
         }
-        Ok(())
+    }
+
+    /// Makes something we can draw from the colours of its pixels.
+    pub fn bitmap(&self, pixels: &[u8], size: u32) -> Result<ID2D1Bitmap> {
+        let about = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let shape = D2D_SIZE_U {
+            width: size,
+            height: size,
+        };
+        let start = Some(pixels.as_ptr().cast());
+        unsafe { self.target.CreateBitmap(shape, start, size * 4, &about) }
     }
 
     /// Draws an icon's shapes, with the top left of its grid at `x`, `y`.
@@ -438,6 +461,30 @@ impl Canvas {
         })
     }
 
+    /// Gets one line of small text ready. If it's wider than `room`, it gets cut
+    /// off with "..." at the end.
+    pub fn prepare_row(&self, text: &str, room: f32) -> Result<Paragraph> {
+        let format = self.text_format(PARAGRAPH_SIZE)?;
+        self.cut_off(&format)?;
+        // The same height for every row, even with emoji in it.
+        unsafe {
+            format.SetLineSpacing(
+                DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                LINE_HEIGHT,
+                LETTERS_BOTTOM,
+            )?;
+        }
+        let spacing = PARAGRAPH_SIZE * LETTER_SPACING;
+        let text = text.to_uppercase();
+        let layout = self.place_letters(&text, &format, PARAGRAPH_SIZE, room, spacing)?;
+        unsafe { layout.SetMaxHeight(LINE_HEIGHT)? };
+        Ok(Paragraph {
+            layout,
+            width: room,
+            height: LINE_HEIGHT,
+        })
+    }
+
     pub fn draw_paragraph(
         &self,
         text: &Paragraph,
@@ -496,22 +543,22 @@ impl Canvas {
     /// `room` gets cut off with "..." at the end.
     fn lay_out(&self, text: &str, size: f32, room: f32) -> Result<IDWriteTextLayout1> {
         let format = self.text_format(size)?;
+        self.cut_off(&format)?;
+        let spacing = size * LETTER_SPACING;
+        self.place_letters(&text.to_uppercase(), &format, size, room, spacing)
+    }
+
+    /// Keeps text on one line, with "..." where it doesn't fit.
+    fn cut_off(&self, format: &IDWriteTextFormat) -> Result<()> {
         unsafe {
             format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            let dots = self.writer.CreateEllipsisTrimmingSign(&format)?;
+            let dots = self.writer.CreateEllipsisTrimmingSign(format)?;
             let trimming = DWRITE_TRIMMING {
                 granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
                 ..Default::default()
             };
-            format.SetTrimming(&trimming, &dots)?;
+            format.SetTrimming(&trimming, &dots)
         }
-        self.place_letters(
-            &text.to_uppercase(),
-            &format,
-            size,
-            room,
-            size * LETTER_SPACING,
-        )
     }
 
     /// Our font, at this size.

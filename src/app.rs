@@ -16,19 +16,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
     GetForegroundWindow, GetMessageW, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TrackPopupMenu, WM_APP, WM_DESTROY,
-    WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    MF_UNCHECKED, MSG, PM_QS_INPUT, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TrackPopupMenu,
+    WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result, w};
 
 use crate::account;
+use crate::settings;
 use crate::setup;
 use crate::startup;
 use crate::window::{close_bar, open_bar};
 
 /// Our own message for "the icon was clicked, so open the menu".
 const MENU_WANTED: u32 = WM_APP + 2;
+
+/// How many pieces of mouse and keyboard news to handle in one go.
+const MOST_INPUT: u32 = 100;
 
 const CLASS: PCWSTR = w!("SpotifyDashApp");
 static ICON: &[u8] = include_bytes!("../assets/tray.png");
@@ -37,6 +41,7 @@ static ICON: &[u8] = include_bytes!("../assets/tray.png");
 const START_WITH_WINDOWS: usize = 1;
 const QUIT: usize = 2;
 const DISCONNECT: usize = 3;
+const REMEMBER_PLAYLISTS: usize = 4;
 
 /// Runs the app until you choose Quit.
 pub fn run() -> Result<()> {
@@ -82,6 +87,27 @@ pub fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Deals with any mouse and keyboard news that's waiting.
+///
+/// Windows gives us the messages we send ourselves first. An animation sends one
+/// for every frame, so without this, the mouse would have to wait until it ends.
+pub fn handle_waiting_input() {
+    let mut message = MSG::default();
+    // Don't let a very busy mouse hold up the animation either.
+    for _ in 0..MOST_INPUT {
+        unsafe {
+            if !PeekMessageW(&mut message, None, 0, 0, PM_REMOVE | PM_QS_INPUT).as_bool() {
+                return;
+            }
+            if message.message == WM_QUIT {
+                PostQuitMessage(0); // leave it for the main loop
+                return;
+            }
+            DispatchMessageW(&message);
+        }
+    }
 }
 
 /// Prints the error if something failed, then carries on.
@@ -138,8 +164,10 @@ fn open_menu(window: HWND) -> Result<()> {
         let _ = SetForegroundWindow(window);
 
         let mut picked = show_menu(window, mouse)?;
-        while picked == START_WITH_WINDOWS {
-            report(if startup::is_on() {
+        while picked == START_WITH_WINDOWS || picked == REMEMBER_PLAYLISTS {
+            report(if picked == REMEMBER_PLAYLISTS {
+                settings::set_remember_playlists(!settings::remembers_playlists())
+            } else if startup::is_on() {
                 startup::turn_off()
             } else {
                 startup::turn_on()
@@ -167,14 +195,14 @@ fn open_menu(window: HWND) -> Result<()> {
 /// your choice, or 0 if you closed the menu.
 fn show_menu(window: HWND, position: POINT) -> Result<usize> {
     unsafe {
-        // Check every time, as it can also be changed in Task Manager.
-        let tick = if startup::is_on() {
-            MF_CHECKED
-        } else {
-            MF_UNCHECKED
-        };
+        let tick = |is_on| if is_on { MF_CHECKED } else { MF_UNCHECKED };
         let menu = CreatePopupMenu()?;
-        AppendMenuW(menu, tick, START_WITH_WINDOWS, w!("Start with Windows"))?;
+        // Check every time, as it can also be changed in Task Manager.
+        let starts = tick(startup::is_on());
+        AppendMenuW(menu, starts, START_WITH_WINDOWS, w!("Start with Windows"))?;
+        let remembers = tick(settings::remembers_playlists());
+        let label = w!("Remember open playlists");
+        AppendMenuW(menu, remembers, REMEMBER_PLAYLISTS, label)?;
         if account::saved_id().is_some() {
             AppendMenuW(menu, MF_STRING, DISCONNECT, w!("Disconnect Spotify"))?;
         }

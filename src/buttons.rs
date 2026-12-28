@@ -35,7 +35,7 @@ const PREVIOUS_ICON: &[Shape] = &[
     &[[1.5, 1.5], [1.5, 10.5]],
     &[[10.5, 1.5], [4.0, 6.0], [10.5, 10.5], [10.5, 1.5]],
 ];
-const PLAY_ICON: &[Shape] = &[&[[3.0, 1.0], [10.5, 6.0], [3.0, 11.0], [3.0, 1.0]]];
+pub const PLAY_ICON: &[Shape] = &[&[[3.0, 1.0], [10.5, 6.0], [3.0, 11.0], [3.0, 1.0]]];
 const PAUSE_ICON: &[Shape] = &[&[[3.5, 1.5], [3.5, 10.5]], &[[8.5, 1.5], [8.5, 10.5]]];
 const NEXT_ICON: &[Shape] = &[
     &[[1.5, 1.5], [8.0, 6.0], [1.5, 10.5], [1.5, 1.5]],
@@ -57,7 +57,7 @@ const REPEAT_ONE_ICON: &[Shape] = &[
 ];
 
 // An arrow pointing the way the panel will slide, next to a list.
-const OPEN_LIST_ICON: &[Shape] = &[
+pub const OPEN_LIST_ICON: &[Shape] = &[
     &[[3.5, 4.0], [1.0, 6.5], [3.5, 9.0]],
     &[[6.0, 2.5], [11.5, 2.5]],
     &[[6.0, 6.5], [11.5, 6.5]],

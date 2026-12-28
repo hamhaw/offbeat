@@ -20,6 +20,10 @@
 //   setup.rs     the steps for connecting to Spotify, in the panel
 //   setup_paint.rs   draws them
 //   clipboard.rs copies and pastes text
+//   playlists.rs     your playlists, and playing one
+//   playlists_paint.rs   draws them
+//   settings.rs      small choices we remember
+//   spotify_app.rs   finds and opens the Spotify app
 //   account.rs   signs in to your Spotify account, for playlists
 //   worker.rs    waits for Spotify, so the bar doesn't have to
 //   startup.rs   the "Start with Windows" setting
@@ -38,8 +42,12 @@ mod media;
 mod paint;
 mod panel;
 mod panel_paint;
+mod playlists;
+mod playlists_paint;
+mod settings;
 mod setup;
 mod setup_paint;
+mod spotify_app;
 mod startup;
 mod window;
 mod worker;

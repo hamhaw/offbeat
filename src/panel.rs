@@ -4,6 +4,7 @@
 // everything back to Windows, so it costs nothing the rest of the time.
 
 use std::cell::RefCell;
+use std::thread;
 use std::time::Instant;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -22,17 +23,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, IDC_ARROW, KillTimer, LoadCursorW, PostMessageW, RI_MOUSE_LEFT_BUTTON_DOWN,
     RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, RegisterClassW, SW_SHOWNOACTIVATE,
     SetForegroundWindow, SetTimer, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED,
-    WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
+    WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{PCWSTR, Result, w};
 
-use crate::app::report;
+use crate::app::{handle_waiting_input, report};
 use crate::buttons::{Button, FADE_SECONDS, fade_buttons};
 use crate::media::NowPlaying;
 use crate::paint::Motion;
 use crate::panel_paint::{PANEL_BUTTONS, PANEL_HEIGHT, PANEL_WIDTH, PanelPainter};
+use crate::playlists;
+use crate::settings;
 use crate::setup::{self, Press};
+use crate::spotify_app;
 use crate::window::{
     FADE_TIMER_MS, PANEL_CHANGED, PANEL_DRAGGED, PANEL_PRESSED, WM_MOUSELEAVE, ask_about_leaving,
     mouse_x,
@@ -55,6 +60,21 @@ const RISE: f32 = 12.0;
 /// How long the playlists take to slide out or back in.
 const SIDE_SECONDS: f32 = 0.22;
 
+/// How far from the middle click the mouse can be without scrolling.
+const STILL_ZONE: f32 = 8.0;
+/// Each step further away scrolls this many steps a second faster.
+const GLIDE_SPEED: f32 = 8.0;
+
+/// Scrolling with the middle button: the list moves while the mouse is above or
+/// below where you clicked, and goes faster the further away it is.
+struct Glide {
+    // How far down the panel you clicked.
+    start: f32,
+    // Whether the button is still down, and whether it has scrolled yet.
+    is_held: bool,
+    has_moved: bool,
+}
+
 /// What the panel remembers while it's open.
 struct Panel {
     window: HWND,
@@ -73,6 +93,11 @@ struct Panel {
     // The button under the mouse, if there is one.
     hovered: Option<Button>,
     last_fade: Instant,
+    // How far down the scrollbar you're holding it, while you drag it.
+    grip: Option<f32>,
+    glide: Option<Glide>,
+    // Whether this click only stopped a glide, so it shouldn't do anything else.
+    skip_click: bool,
 }
 
 thread_local! {
@@ -82,7 +107,7 @@ thread_local! {
 
 /// Opens the panel, or closes it if it's already open. The bar fills it in, by
 /// calling `draw` afterwards.
-pub fn toggle(bar: HWND, taskbar: HWND, last_used: HWND, song: &NowPlaying) -> Result<()> {
+pub fn toggle(bar: HWND, taskbar: HWND, last_used: HWND, song: Option<&NowPlaying>) -> Result<()> {
     PANEL.with_borrow_mut(|panel| {
         if let Some(panel) = panel {
             return if panel.is_closing {
@@ -94,6 +119,14 @@ pub fn toggle(bar: HWND, taskbar: HWND, last_used: HWND, song: &NowPlaying) -> R
         // `insert` puts the new panel in its place, and lets us carry on with it.
         let panel = panel.insert(Panel::new(bar, taskbar, last_used)?);
         report(panel.painter.set_song(song));
+        let was_open = settings::remembers_playlists() && settings::were_playlists_open();
+        if setup::is_connected() && (was_open || song.is_none()) {
+            // With nothing playing, the playlists are what you're most likely to
+            // want, so have them out then too.
+            setup::opened(bar);
+            panel.painter.side_open = true;
+            panel.painter.slide_to(1.0)?;
+        }
         panel.reopen()
     })
 }
@@ -108,14 +141,9 @@ pub fn close_now() {
     }
 }
 
-/// Gets a new song ready, if the panel is open. `None` means Spotify has closed,
-/// which leaves nothing to show.
+/// Gets a new song ready, if the panel is open. `None` means nothing is playing.
 pub fn set_song(song: Option<&NowPlaying>) {
-    with_panel(|panel| match song {
-        Some(song) => panel.painter.set_song(song),
-        None if panel.is_closing => Ok(()),
-        None => panel.close(),
-    });
+    with_panel(|panel| panel.painter.set_song(song));
 }
 
 /// Keeps the current song to one side, so it can slide away.
@@ -203,6 +231,9 @@ impl Panel {
                 is_animating: false,
                 hovered: None,
                 last_fade: Instant::now(),
+                grip: None,
+                glide: None,
+                skip_click: false,
             })
         }
     }
@@ -223,6 +254,8 @@ impl Panel {
     /// Starts closing. The window goes away at the end of the animation.
     fn close(&mut self) -> Result<()> {
         self.is_closing = true;
+        self.grip = None;
+        self.stop_glide()?;
         unsafe {
             // If you've already moved on to another app, leave that one focused.
             if GetForegroundWindow() == self.window {
@@ -253,13 +286,20 @@ impl Panel {
         if side_moved {
             self.painter.slide_to(side)?;
         }
-        if side_moved || shown != self.shown {
+        // While the side moves, it gets drawn anyway.
+        let has_glided = self.glide_step(seconds)?;
+        let is_scrolling = playlists::scroll_step(seconds) || has_glided;
+        if is_scrolling && !side_moved && side > 0.0 {
+            self.painter.redraw_side()?;
+        }
+        if is_scrolling || side_moved || shown != self.shown {
             self.shown = shown;
             self.show()?;
         }
 
         let side_done = side == if side_open { 1.0 } else { 0.0 };
-        if shown == 1.0 && !self.is_closing && side_done {
+        let is_still = !is_scrolling && self.glide.is_none();
+        if shown == 1.0 && !self.is_closing && side_done && is_still {
             return Ok(());
         }
         unsafe {
@@ -318,15 +358,165 @@ impl Panel {
         if self.painter.dragged.is_some() {
             return self.drag_line(x);
         }
+        if let Some(grip) = self.grip {
+            return self.drag_bar(y, grip);
+        }
+        if self.glide.is_some() {
+            return Ok(()); // `glide_step` follows the mouse by itself
+        }
+        self.point_at_bar(self.painter.is_on_bar(x, y))?;
         self.point_at_line(self.painter.is_on_line(x, y))?;
         self.point_at_setup(self.painter.press_at(x, y))?;
+        self.point_at_list(Some((x, y)))?;
         self.hover(self.painter.button_at(x, y))
     }
 
     fn mouse_left(&mut self) -> Result<()> {
+        self.point_at_bar(false)?;
         self.point_at_line(false)?;
         self.point_at_setup(None)?;
+        self.point_at_list(None)?;
         self.hover(None)
+    }
+
+    /// Lights up the playlist under the mouse.
+    fn point_at_list(&mut self, mouse: Option<(i32, i32)>) -> Result<()> {
+        let before = self.painter.row_under_mouse();
+        self.painter.mouse = mouse;
+        let row = self.painter.row_under_mouse();
+        if row == before {
+            return Ok(());
+        }
+        if row.is_some() {
+            ask_about_leaving(self.window)?;
+        }
+        self.redraw_list()
+    }
+
+    /// Draws only the playlists' side again, and shows it.
+    fn redraw_list(&mut self) -> Result<()> {
+        self.painter.redraw_side()?;
+        self.show()
+    }
+
+    /// Scrolls the playlists, if they're showing.
+    fn turn_wheel(&mut self, notches: f32) -> Result<()> {
+        if self.painter.side < 1.0 || !setup::shows_list() || self.grip.is_some() {
+            return Ok(());
+        }
+        self.stop_glide()?;
+        playlists::turn_wheel(notches);
+        if playlists::put_away_message() {
+            self.redraw_list()?;
+        }
+        self.animate()
+    }
+
+    /// Lights up the scrollbar when the mouse is on it.
+    fn point_at_bar(&mut self, on_bar: bool) -> Result<()> {
+        if on_bar == self.painter.list.is_bar_lit {
+            return Ok(());
+        }
+        self.painter.list.is_bar_lit = on_bar;
+        if on_bar {
+            ask_about_leaving(self.window)?;
+        }
+        self.redraw_list()
+    }
+
+    /// Takes hold of the scrollbar. Pressing above or below it brings its middle
+    /// to the mouse first.
+    fn grab_bar(&mut self, y: i32) -> Result<()> {
+        let Some((top, height)) = playlists::scrollbar() else {
+            return Ok(());
+        };
+        let place = self.painter.height_at(y) - top;
+        let grip = if (0.0..height).contains(&place) {
+            place
+        } else {
+            height / 2.0
+        };
+        self.grip = Some(grip);
+        playlists::put_away_message();
+        self.point_at_bar(true)?;
+        self.drag_bar(y, grip)
+    }
+
+    fn drag_bar(&mut self, y: i32, grip: f32) -> Result<()> {
+        if playlists::move_scrollbar(self.painter.height_at(y) - grip) {
+            self.redraw_list()?;
+        }
+        Ok(())
+    }
+
+    /// Starts scrolling with the middle button, or stops if you already were.
+    fn middle_down(&mut self, x: i32, y: i32) -> Result<()> {
+        if self.glide.is_some() {
+            return self.stop_glide();
+        }
+        let Some(place) = self.painter.on_list(x, y) else {
+            return Ok(());
+        };
+        let is_dragging = self.grip.is_some() || self.painter.dragged.is_some();
+        if is_dragging || playlists::scrollbar().is_none() {
+            return Ok(());
+        }
+        self.glide = Some(Glide {
+            start: place.1,
+            is_held: true,
+            has_moved: false,
+        });
+        playlists::put_away_message();
+        self.painter.list.anchor = Some(place);
+        self.painter.mouse = None; // don't light up rows as they go past
+        // Tell us when you let go, even if that's outside the panel.
+        unsafe { SetCapture(self.window) };
+        self.redraw_list()?;
+        self.animate()
+    }
+
+    /// If you held the button down to scroll, letting go stops it. After a plain
+    /// click it carries on, until you click again.
+    fn middle_up(&mut self) -> Result<()> {
+        let Some(glide) = &mut self.glide else {
+            return Ok(());
+        };
+        glide.is_held = false;
+        if glide.has_moved {
+            return self.stop_glide();
+        }
+        Ok(())
+    }
+
+    fn stop_glide(&mut self) -> Result<()> {
+        if self.glide.take().is_none() {
+            return Ok(());
+        }
+        self.painter.list.anchor = None;
+        self.redraw_list()
+    }
+
+    /// Scrolls a little further, by how far the mouse is from where you clicked.
+    /// Says whether the list moved.
+    fn glide_step(&mut self, seconds: f32) -> Result<bool> {
+        let Some(glide) = &mut self.glide else {
+            return Ok(false);
+        };
+        let mut mouse = POINT::default();
+        let mut window = RECT::default();
+        unsafe {
+            GetCursorPos(&mut mouse)?;
+            GetWindowRect(self.window, &mut window)?;
+        }
+        let away = self.painter.height_at(mouse.y - window.top) - glide.start;
+        // Below 0 means that the mouse hasn't gone far enough yet.
+        let further = away.abs() - STILL_ZONE;
+        if further <= 0.0 {
+            return Ok(false);
+        }
+        glide.has_moved = true;
+        let distance = further * GLIDE_SPEED * seconds;
+        Ok(playlists::move_by(distance.copysign(away)))
     }
 
     /// Lights up the setup button under the mouse.
@@ -353,13 +543,21 @@ impl Panel {
         self.tell_bar(PANEL_CHANGED, 0)
     }
 
-    /// Starts dragging, if the mouse went down on the progress line.
+    /// Starts dragging, if the mouse went down on the progress line or scrollbar.
     fn mouse_down(&mut self, x: i32, y: i32) -> Result<()> {
-        if !self.painter.is_on_line(x, y) {
+        self.skip_click = self.glide.is_some();
+        if self.skip_click {
+            return self.stop_glide();
+        }
+        let on_bar = self.painter.is_on_bar(x, y);
+        if !on_bar && !self.painter.is_on_line(x, y) {
             return Ok(());
         }
         // Until you let go, tell us about the mouse even outside the panel.
         unsafe { SetCapture(self.window) };
+        if on_bar {
+            return self.grab_bar(y);
+        }
         self.drag_line(x)
     }
 
@@ -372,23 +570,39 @@ impl Panel {
         self.tell_bar(PANEL_CHANGED, 0)
     }
 
-    /// Forgets about dragging, so the song carries on from where it was.
+    /// Forgets about dragging, so the song carries on from where it was. The list
+    /// stays where you dragged it to.
     fn cancel_drag(&mut self) -> Result<()> {
+        self.grip = None;
+        if self.glide.as_ref().is_some_and(|glide| glide.is_held) {
+            return self.stop_glide();
+        }
         if self.painter.dragged.take().is_none() {
             return Ok(());
         }
         self.tell_bar(PANEL_CHANGED, 0)
     }
 
-    /// Escape cancels a drag if there is one, and closes the panel if not.
+    /// Escape stops a drag or glide if there is one, and closes the panel if not.
     fn escape(&mut self) -> Result<()> {
-        if self.painter.dragged.is_some() {
+        if self.glide.is_some() {
+            return self.stop_glide();
+        }
+        if self.painter.dragged.is_some() || self.grip.is_some() {
             return self.cancel_drag();
         }
         self.close()
     }
 
     fn mouse_up(&mut self, x: i32, y: i32) -> Result<()> {
+        if self.grip.take().is_some() {
+            // You may have let go somewhere else.
+            return self.point_at_bar(self.painter.is_on_bar(x, y));
+        }
+        if self.skip_click {
+            self.skip_click = false;
+            return Ok(());
+        }
         // `take` gives us the value and leaves `None`, which ends the drag.
         match self.painter.dragged.take() {
             Some(share) => self.drop_line(share),
@@ -408,6 +622,7 @@ impl Panel {
         if self.painter.side_open {
             setup::opened(self.bar);
         }
+        report(settings::save_playlists_open(self.painter.side_open));
         // The button looks different now.
         self.tell_bar(PANEL_CHANGED, 0)?;
         self.animate()
@@ -421,6 +636,19 @@ impl Panel {
             // The page may be different now, so there's nothing to light up.
             self.painter.pointed = None;
             return self.tell_bar(PANEL_CHANGED, 0);
+        }
+        self.painter.mouse = Some((x, y));
+        if let Some(pointed) = self.painter.row_under_mouse() {
+            let is_double = playlists::click(pointed.row);
+            if is_double || pointed.on_play {
+                playlists::play(pointed.row, self.bar);
+            }
+            return self.tell_bar(PANEL_CHANGED, 0);
+        }
+        if self.painter.is_on_open(x, y) {
+            // This can take a moment, so don't make the panel wait.
+            thread::spawn(|| report(spotify_app::open()));
+            return Ok(());
         }
         let pressed = self.painter.button_at(x, y);
         if pressed == Some(Button::Playlists) {
@@ -563,6 +791,7 @@ extern "system" fn handle_message(
     unsafe {
         match message {
             NEXT_FRAME => {
+                handle_waiting_input();
                 with_panel(Panel::next_frame);
                 let is_closed = PANEL.with_borrow(|panel| {
                     panel
@@ -596,8 +825,27 @@ extern "system" fn handle_message(
                 with_panel(Panel::fade);
                 LRESULT(0)
             }
+            WM_MOUSEWHEEL => {
+                // The second 16 bits say how far it turned: 120 for each notch.
+                let turned = (wparam.0 >> 16) as i16;
+                with_panel(|panel| panel.turn_wheel(turned as f32 / 120.0));
+                LRESULT(0)
+            }
             WM_LBUTTONDOWN => {
                 with_panel(|panel| panel.mouse_down(mouse_x(lparam), mouse_y(lparam)));
+                LRESULT(0)
+            }
+            WM_MBUTTONDOWN => {
+                with_panel(|panel| panel.middle_down(mouse_x(lparam), mouse_y(lparam)));
+                LRESULT(0)
+            }
+            WM_MBUTTONUP => {
+                with_panel(Panel::middle_up);
+                let _ = ReleaseCapture();
+                LRESULT(0)
+            }
+            WM_RBUTTONDOWN => {
+                with_panel(Panel::stop_glide);
                 LRESULT(0)
             }
             WM_LBUTTONUP => {

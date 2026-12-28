@@ -35,7 +35,7 @@ enum Job {
 }
 
 pub enum News {
-    /// The current song, or `None` if Spotify is closed.
+    /// The current song, or `None` if Spotify is closed or hasn't played yet.
     Song(Option<NowPlaying>),
     Progress(Option<Progress>),
 }

@@ -10,17 +10,21 @@
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Data::Json::{JsonObject, JsonValueType};
+use crate::spotify_app;
+use windows::Data::Json::{JsonObject, JsonValue, JsonValueType};
 use windows::Foundation::{Uri, WwwFormUrlDecoder};
 use windows::Security::Cryptography::Core::HashAlgorithmProvider;
 use windows::Security::Cryptography::{BinaryStringEncoding, CryptographicBuffer};
 use windows::Storage::Streams::{IBuffer, UnicodeEncoding};
 use windows::Web::Http::Filters::HttpBaseProtocolFilter;
-use windows::Web::Http::{HttpClient, HttpMethod, HttpRequestMessage, HttpStringContent};
+use windows::Web::Http::{
+    HttpClient, HttpMethod, HttpRequestMessage, HttpStatusCode, HttpStringContent,
+};
 use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, ERROR_NOT_FOUND};
 use windows::Win32::Security::Credentials::{
     CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
@@ -28,7 +32,7 @@ use windows::Win32::Security::Credentials::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{Error, HRESULT, HSTRING, PCWSTR, PWSTR, Result, h, w};
+use windows::core::{Array, Error, HRESULT, HSTRING, PCWSTR, PWSTR, Result, h, w};
 
 const SIGN_IN_PAGE: &str = "https://accounts.spotify.com/authorize";
 const KEY_PAGE: &str = "https://accounts.spotify.com/api/token";
@@ -36,8 +40,14 @@ const KEY_PAGE: &str = "https://accounts.spotify.com/api/token";
 const API: &str = "https://api.spotify.com/";
 const PLAYLISTS_PAGE: &str = "https://api.spotify.com/v1/me/playlists?limit=50";
 
-/// What we ask to be allowed to do: see your playlists, and play one.
-const PERMISSIONS: &str = "playlist-read-private user-modify-playback-state";
+const PLAY_PAGE: &str = "https://api.spotify.com/v1/me/player/play";
+
+const DEVICES_PAGE: &str = "https://api.spotify.com/v1/me/player/devices";
+
+/// What we ask to be allowed to do: see your playlists, find Spotify on this PC,
+/// and play something there.
+const PERMISSIONS: &str =
+    "playlist-read-private user-read-playback-state user-modify-playback-state";
 
 /// Where Spotify sends your browser after you sign in: back to this PC. It has to
 /// be in your Spotify app's settings too.
@@ -56,6 +66,12 @@ const CHECK_EVERY: Duration = Duration::from_millis(200);
 const READ_TIME: Duration = Duration::from_secs(2);
 const READ_LIMIT: u64 = 16_384;
 
+/// Spotify's short-lived keys last an hour. We get a new one a bit before that.
+const KEY_TIME: Duration = Duration::from_secs(50 * 60);
+/// How long Spotify gets to open and start playing.
+const OPEN_TIME: Duration = Duration::from_secs(25);
+const TRY_AGAIN_AFTER: Duration = Duration::from_millis(1000);
+
 /// The name of our entry in Credential Manager.
 const ENTRY: PCWSTR = w!("spotify-dash");
 
@@ -65,6 +81,21 @@ struct Account {
     client_id: String,
     /// The long-lived key, which gets us a new short-lived one each time.
     key: String,
+}
+
+/// The short-lived key we're using, and when we got it. Several threads can need
+/// it at once, so the Mutex makes them take turns.
+static SHORT_KEY: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+/// Goes up each time you pick a playlist, so an older pick knows to give up.
+static LATEST_PICK: AtomicU32 = AtomicU32::new(0);
+
+pub struct Playlist {
+    pub name: String,
+    /// Spotify's own name for it, like "spotify:playlist:37i9dQ".
+    pub uri: String,
+    /// Where its cover is on the internet, or empty if it hasn't got one.
+    pub cover: String,
 }
 
 /// Signs in to Spotify, which takes until you've finished in your browser. It
@@ -106,6 +137,7 @@ pub fn connect(client_id: &str, stop: &AtomicBool) -> Result<()> {
         return Err(problem("Signing in was cancelled."));
     }
     let client_id = client_id.to_string();
+    forget_short_key();
     save_account(&Account { client_id, key })
 }
 
@@ -137,27 +169,31 @@ pub fn saved_id() -> Option<String> {
     saved_account().ok().map(|account| account.client_id)
 }
 
-/// Gets the names of all your playlists.
-pub fn get_playlists() -> Result<Vec<String>> {
-    let key = short_key()?;
-    let mut names = Vec::new();
+pub fn get_playlists() -> Result<Vec<Playlist>> {
+    let mut playlists = Vec::new();
     // Spotify sends 50 at a time, along with where to find the next 50.
     let mut next = Some(PLAYLISTS_PAGE.to_string());
     while let Some(page) = next {
-        let answer = get(&page, &key)?;
-        next = read_page(&answer, &mut names)?;
+        let (status, answer) = ask(HttpMethod::Get()?, &page, None)?;
+        check(status, &answer)?;
+        next = read_page(&answer, &mut playlists)?;
     }
-    Ok(names)
+    Ok(playlists)
 }
 
-/// Adds one page's playlists to `names`, and says where the next page is.
-fn read_page(answer: &JsonObject, names: &mut Vec<String>) -> Result<Option<String>> {
+/// Adds one page of playlists to the others, and says where the next page is.
+fn read_page(answer: &JsonObject, playlists: &mut Vec<Playlist>) -> Result<Option<String>> {
     for item in answer.GetNamedArray(h!("items"))? {
         // Spotify sometimes leaves gaps in the list.
-        if item.ValueType()? == JsonValueType::Object {
-            let name = item.GetObject()?.GetNamedString(h!("name"))?;
-            names.push(name.to_string_lossy());
+        if item.ValueType()? != JsonValueType::Object {
+            continue;
         }
+        let item = item.GetObject()?;
+        playlists.push(Playlist {
+            name: item.GetNamedString(h!("name"))?.to_string_lossy(),
+            uri: item.GetNamedString(h!("uri"))?.to_string_lossy(),
+            cover: smallest_cover(&item).unwrap_or_default(),
+        });
     }
     let next = answer.GetNamedValue(h!("next"))?;
     if next.ValueType()? != JsonValueType::String {
@@ -168,8 +204,114 @@ fn read_page(answer: &JsonObject, names: &mut Vec<String>) -> Result<Option<Stri
     Ok(next.starts_with(API).then_some(next))
 }
 
-/// Gets a key that works for the next hour.
+/// Finds a playlist's cover. Spotify lists several sizes, with the smallest last.
+fn smallest_cover(playlist: &JsonObject) -> Result<String> {
+    let covers = playlist.GetNamedArray(h!("images"))?;
+    let last = covers.Size()?.saturating_sub(1);
+    let address = covers.GetObjectAt(last)?.GetNamedString(h!("url"))?;
+    Ok(address.to_string_lossy())
+}
+
+/// Downloads a cover. Anyone can see those, so this doesn't need a key.
+pub fn download(address: &str) -> Result<Vec<u8>> {
+    if !address.starts_with("https://") {
+        return Err(problem("That isn't a safe address."));
+    }
+    let address = Uri::CreateUri(&HSTRING::from(address))?;
+    let file = client()?.GetBufferAsync(&address)?.join()?;
+    let mut bytes = Array::new();
+    CryptographicBuffer::CopyToByteArray(&file, &mut bytes)?;
+    Ok(bytes.to_vec())
+}
+
+/// Plays a playlist in Spotify on this PC, and opens Spotify first if it has to.
+/// Runs `waiting` if that's going to take a moment.
+pub fn play(uri: &str, waiting: impl Fn()) -> Result<()> {
+    let pick = LATEST_PICK.fetch_add(1, Ordering::Relaxed) + 1;
+    let what = JsonObject::new()?;
+    let uri = JsonValue::CreateStringValue(&HSTRING::from(uri))?;
+    what.SetNamedValue(h!("context_uri"), &uri)?;
+    let what = what.Stringify()?.to_string_lossy();
+
+    let start = Instant::now();
+    if !spotify_app::is_running()? {
+        waiting();
+        spotify_app::open()?;
+        thread::sleep(TRY_AGAIN_AFTER);
+    }
+    // A Spotify that has only just opened isn't ready yet, so keep trying.
+    while start.elapsed() < OPEN_TIME {
+        if let Some(id) = find_this_pc()? {
+            let page = format!("{PLAY_PAGE}?device_id={id}");
+            let (status, answer) = ask(HttpMethod::Put()?, &page, Some(&what))?;
+            // 404 means "not ready", and 500 or more is trouble at their end.
+            if status != HttpStatusCode::NotFound && status.0 < 500 {
+                return check(status, &answer);
+            }
+        }
+        waiting();
+        thread::sleep(TRY_AGAIN_AFTER);
+        if LATEST_PICK.load(Ordering::Relaxed) != pick {
+            return Ok(()); // you've picked something else since
+        }
+    }
+    Err(problem(
+        "Spotify didn't answer. Play any song there, then try again.",
+    ))
+}
+
+/// Finds Spotify's number for this PC, or `None` if Spotify isn't ready here.
+fn find_this_pc() -> Result<Option<String>> {
+    let (status, answer) = ask(HttpMethod::Get()?, DEVICES_PAGE, None)?;
+    // Older sign-ins were made before we asked for this permission.
+    if status == HttpStatusCode::Forbidden && reason(&answer).contains("scope") {
+        return Err(Error::new(
+            ENDED,
+            "We need one more permission. Please sign in again.",
+        ));
+    }
+    check(status, &answer)?;
+    let pc_name = std::env::var("COMPUTERNAME").unwrap_or_default();
+    pick_device(&answer, &pc_name)
+}
+
+/// Picks the device with this PC's name. If none has it but there's only one
+/// computer, it must be that one.
+fn pick_device(answer: &JsonObject, pc_name: &str) -> Result<Option<String>> {
+    let pc_name = pc_name.to_lowercase();
+    let mut computers = Vec::new();
+    for item in answer.GetNamedArray(h!("devices"))? {
+        let device = item.GetObject()?;
+        let read = |name: &HSTRING| {
+            let text = device.GetNamedString(name).unwrap_or_default();
+            text.to_string_lossy()
+        };
+        let id = read(h!("id"));
+        if id.is_empty() || !read(h!("type")).eq_ignore_ascii_case("computer") {
+            continue;
+        }
+        // Windows shortens this name to 15 letters, but Spotify might not.
+        if !pc_name.is_empty() && read(h!("name")).to_lowercase().starts_with(&pc_name) {
+            return Ok(Some(id));
+        }
+        computers.push(id);
+    }
+    Ok(if computers.len() == 1 {
+        computers.pop()
+    } else {
+        None
+    })
+}
+
+/// Gets a key that works for a while, or the one we already have.
 fn short_key() -> Result<String> {
+    // If another thread crashed while it had this, carry on regardless.
+    let mut saved = SHORT_KEY.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((key, since)) = &*saved
+        && since.elapsed() < KEY_TIME
+    {
+        return Ok(key.clone());
+    }
     let account = saved_account()?;
     let answer = ask_for_key(&[
         ("grant_type", "refresh_token"),
@@ -181,11 +323,17 @@ fn short_key() -> Result<String> {
         let key = key.to_string_lossy();
         save_account(&Account { key, ..account })?;
     }
-    Ok(answer.GetNamedString(h!("access_token"))?.to_string_lossy())
+    let key = answer.GetNamedString(h!("access_token"))?.to_string_lossy();
+    *saved = Some((key.clone(), Instant::now()));
+    Ok(key)
+}
+
+fn forget_short_key() {
+    *SHORT_KEY.lock().unwrap_or_else(|error| error.into_inner()) = None;
 }
 
 /// Sends a form to Spotify's page for keys.
-fn post(details: &[(&str, &str)]) -> Result<(bool, JsonObject)> {
+fn post(details: &[(&str, &str)]) -> Result<(HttpStatusCode, JsonObject)> {
     let page = Uri::CreateUri(&HSTRING::from(KEY_PAGE))?;
     let request = HttpRequestMessage::Create(&HttpMethod::Post()?, &page)?;
     request.SetContent(
@@ -199,8 +347,8 @@ fn post(details: &[(&str, &str)]) -> Result<(bool, JsonObject)> {
 }
 
 fn ask_for_key(details: &[(&str, &str)]) -> Result<JsonObject> {
-    let (worked, answer) = post(details)?;
-    if worked {
+    let (status, answer) = post(details)?;
+    if status == HttpStatusCode::Ok {
         return Ok(answer);
     }
     let reason = answer.GetNamedString(h!("error")).unwrap_or_default();
@@ -214,36 +362,63 @@ fn ask_for_key(details: &[(&str, &str)]) -> Result<JsonObject> {
     )))
 }
 
-fn get(page: &str, key: &str) -> Result<JsonObject> {
+/// Asks Spotify for something that needs a key. `details` is sent along with it.
+fn ask(
+    method: HttpMethod,
+    page: &str,
+    details: Option<&str>,
+) -> Result<(HttpStatusCode, JsonObject)> {
     let page = Uri::CreateUri(&HSTRING::from(page))?;
-    let request = HttpRequestMessage::Create(&HttpMethod::Get()?, &page)?;
-    let key = HSTRING::from(format!("Bearer {key}"));
+    let request = HttpRequestMessage::Create(&method, &page)?;
+    let key = HSTRING::from(format!("Bearer {}", short_key()?));
     request.Headers()?.Append(h!("Authorization"), &key)?;
-    let (worked, answer) = send(&request)?;
-    if worked {
-        return Ok(answer);
+    if let Some(details) = details {
+        request.SetContent(
+            &HttpStringContent::CreateFromStringWithEncodingAndMediaType(
+                &HSTRING::from(details),
+                UnicodeEncoding::Utf8,
+                h!("application/json"),
+            )?,
+        )?;
     }
-    let reason = answer
-        .GetNamedObject(h!("error"))
-        .and_then(|error| error.GetNamedString(h!("message")))
-        .unwrap_or_default();
-    Err(problem(&format!(
-        "Spotify said no: {}",
-        reason.to_string_lossy()
-    )))
+    send(&request)
 }
 
-/// Sends a question to Spotify. Gives back whether it worked, and the answer.
-fn send(request: &HttpRequestMessage) -> Result<(bool, JsonObject)> {
+/// Turns a refusal from Spotify into an error.
+fn check(status: HttpStatusCode, answer: &JsonObject) -> Result<()> {
+    // Everything from 200 to 299 means that it worked.
+    if (200..300).contains(&status.0) {
+        return Ok(());
+    }
+    if status == HttpStatusCode::Unauthorized {
+        forget_short_key(); // so that the next try gets a new one
+    }
+    Err(problem(&format!("Spotify said no: {}", reason(answer))))
+}
+
+/// Spotify's own words for why it refused.
+fn reason(answer: &JsonObject) -> String {
+    answer
+        .GetNamedObject(h!("error"))
+        .and_then(|error| error.GetNamedString(h!("message")))
+        .unwrap_or_default()
+        .to_string_lossy()
+}
+
+fn client() -> Result<HttpClient> {
     let settings = HttpBaseProtocolFilter::new()?;
     // Otherwise Windows might open its own password window.
     settings.SetAllowUI(false)?;
-    let client = HttpClient::Create(&settings)?;
-    let response = client.SendRequestAsync(request)?.join()?;
+    HttpClient::Create(&settings)
+}
+
+/// Sends a question to Spotify. Gives back how it went, and the answer.
+fn send(request: &HttpRequestMessage) -> Result<(HttpStatusCode, JsonObject)> {
+    let response = client()?.SendRequestAsync(request)?.join()?;
     let text = response.Content()?.ReadAsStringAsync()?.join()?;
-    // An error might not come with any details, so make do without.
+    // Some answers are empty, so make do without.
     let answer = JsonObject::Parse(&text).or_else(|_| JsonObject::new())?;
-    Ok((response.IsSuccessStatusCode()?, answer))
+    Ok((response.StatusCode()?, answer))
 }
 
 /// Waits for Spotify to send your browser back to us, with a code.
@@ -343,11 +518,16 @@ fn to_text(bytes: &IBuffer) -> Result<String> {
 }
 
 pub fn open_browser(page: &str) -> Result<()> {
-    let page = HSTRING::from(page);
-    let opened = unsafe { ShellExecuteW(None, w!("open"), &page, None, None, SW_SHOWNORMAL) };
+    open_link(page).map_err(|_| problem("I couldn't open your browser."))
+}
+
+/// Opens a link in whichever app it belongs to.
+pub fn open_link(link: &str) -> Result<()> {
+    let link = HSTRING::from(link);
+    let opened = unsafe { ShellExecuteW(None, w!("open"), &link, None, None, SW_SHOWNORMAL) };
     // For historical reasons, numbers up to 32 mean that it failed.
     if opened.0 as usize <= 32 {
-        return Err(problem("I couldn't open your browser."));
+        return Err(problem("Nothing could open that link."));
     }
     Ok(())
 }
@@ -391,6 +571,7 @@ fn save_account(account: &Account) -> Result<()> {
 
 /// Forgets your sign-in.
 pub fn disconnect() -> Result<()> {
+    forget_short_key();
     unsafe { CredDeleteW(ENTRY, CRED_TYPE_GENERIC, None) }
 }
 
@@ -428,14 +609,40 @@ mod tests {
     }
 
     #[test]
+    fn picks_spotify_on_this_pc() {
+        let pick = |devices: &str| {
+            let text = format!(r#"{{"devices":[{devices}]}}"#);
+            let answer = JsonObject::Parse(&HSTRING::from(text)).unwrap();
+            pick_device(&answer, "MY-PC").unwrap()
+        };
+        let phone = r#"{"id":"p","type":"Smartphone","name":"My-PC"}"#;
+        let ours = r#"{"id":"a","type":"Computer","name":"My-PC"}"#;
+        let other = r#"{"id":"b","type":"Computer","name":"Laptop"}"#;
+        let another = r#"{"id":null,"type":"Computer","name":"My-PC"}"#;
+        assert_eq!(pick(""), None);
+        assert_eq!(pick(phone), None);
+        assert_eq!(pick(&[phone, other, ours].join(",")).as_deref(), Some("a"));
+        assert_eq!(pick(&[phone, other].join(",")).as_deref(), Some("b"));
+        assert_eq!(pick(another), None);
+    }
+
+    #[test]
     fn reads_playlists_and_ignores_strange_addresses() {
         let read = |next: &str| {
-            let text = format!(r#"{{"items":[{{"name":"Gym"}},null],"next":{next}}}"#);
-            let mut names = Vec::new();
+            let covers = r#"[{"url":"https://big"},{"url":"https://small"}]"#;
+            let text = format!(
+                r#"{{"items":[{{"name":"Gym","uri":"a","images":{covers}}},null,
+                    {{"name":"New","uri":"b","images":null}}],"next":{next}}}"#
+            );
+            let mut playlists = Vec::new();
             let page = JsonObject::Parse(&HSTRING::from(text)).unwrap();
-            (read_page(&page, &mut names).unwrap(), names)
+            (read_page(&page, &mut playlists).unwrap(), playlists)
         };
-        assert_eq!(read("null"), (None, vec!["Gym".to_string()]));
+        let (next, playlists) = read("null");
+        assert_eq!(next, None);
+        assert_eq!(playlists.len(), 2);
+        assert_eq!(playlists[0].cover, "https://small");
+        assert_eq!(playlists[1].cover, "");
         assert_eq!(read(r#""https://example.com/""#).0, None);
         let more = "https://api.spotify.com/v1/me/playlists?offset=50";
         assert_eq!(read(&format!("\"{more}\"")).0, Some(more.to_string()));

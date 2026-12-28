@@ -28,12 +28,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, Result, w};
 
-use crate::app::report;
+use crate::app::{handle_waiting_input, report};
 use crate::buttons::{Button, FADE_SECONDS, fade_buttons};
 use crate::media::{Action, NowPlaying, Progress};
 use crate::paint::{BUTTONS, Change, Motion, Painter};
 use crate::panel;
 use crate::panel_paint::PANEL_BUTTONS;
+use crate::playlists;
 use crate::setup;
 use crate::worker::{News, Worker};
 
@@ -586,7 +587,7 @@ impl Bar {
         self.painter.set_song(self.song.as_ref())
     }
 
-    /// Finds the button at this spot. There are none while Spotify is closed.
+    /// Finds the button at this spot. There are none while nothing is playing.
     fn button_at(&self, x: i32) -> Option<Button> {
         self.song.as_ref()?;
         self.painter.button_at(x)
@@ -661,14 +662,11 @@ impl Bar {
             self.press(button);
             return Ok(());
         }
-        // There's nothing to show while Spotify is closed.
-        if let Some(song) = &self.song {
-            panel::toggle(self.window, self.taskbar, self.last_used, song)?;
-            self.remember_focus(); // it has just changed
-            self.start_scroll(NEW_SONG_DELAY_MS)?;
-            self.paint()?;
-        }
-        Ok(())
+        let song = self.song.as_ref();
+        panel::toggle(self.window, self.taskbar, self.last_used, song)?;
+        self.remember_focus(); // it has just changed
+        self.start_scroll(NEW_SONG_DELAY_MS)?;
+        self.paint()
     }
 
     /// Does what a button is for, whether it's on the bar or in the panel.
@@ -784,6 +782,7 @@ extern "system" fn handle_message(
                 LRESULT(0)
             }
             NEXT_FRAME => {
+                handle_waiting_input();
                 with_bar(Bar::next_frame);
                 LRESULT(0)
             }
@@ -804,6 +803,7 @@ extern "system" fn handle_message(
             }
             ACCOUNT_NEWS => {
                 setup::receive(window);
+                playlists::receive();
                 with_bar(Bar::paint);
                 LRESULT(0)
             }
