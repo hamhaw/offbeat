@@ -13,7 +13,7 @@ use crate::canvas::{
 };
 use crate::media::{NowPlaying, Played};
 use crate::paint::Motion;
-use crate::playlists;
+use crate::playlists::{self, PageButton};
 use crate::playlists_paint::{ListPainter, Pointed};
 use crate::setup::{self, Press};
 use crate::setup_paint::SetupPainter;
@@ -286,10 +286,19 @@ impl PanelPainter {
         (is_showing && ListPainter::is_on_list(x, y)).then_some((x, y))
     }
 
-    /// Checks whether this spot is on the box for filtering the list.
-    pub fn is_on_filter(&self, x: i32, y: i32) -> bool {
+    /// Checks whether this spot is on the list's text box.
+    pub fn is_on_text(&self, x: i32, y: i32) -> bool {
         let (x, y) = self.on_picture(x, y);
-        self.side == 1.0 && setup::shows_list() && ListPainter::is_on_filter(x, y)
+        self.side == 1.0 && setup::shows_list() && ListPainter::is_on_text(x, y)
+    }
+
+    /// Works out which of the buttons around the list is at this spot, if any.
+    pub fn page_button_at(&self, x: i32, y: i32) -> Option<PageButton> {
+        if self.side < 1.0 || !setup::shows_list() {
+            return None;
+        }
+        let (x, y) = self.on_picture(x, y);
+        ListPainter::button_at(x, y)
     }
 
     /// Checks whether this spot is on the list's scrollbar.

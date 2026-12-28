@@ -96,7 +96,7 @@ pub fn fade(color: D2D1_COLOR_F, solid: f32) -> D2D1_COLOR_F {
 }
 
 /// A rectangle, from its top left corner and its size.
-pub fn area(left: f32, top: f32, width: f32, height: f32) -> D2D_RECT_F {
+pub const fn area(left: f32, top: f32, width: f32, height: f32) -> D2D_RECT_F {
     D2D_RECT_F {
         left,
         top,

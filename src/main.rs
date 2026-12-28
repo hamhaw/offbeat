@@ -22,6 +22,8 @@
 //   clipboard.rs copies and pastes text
 //   playlists.rs     your playlists, and playing one
 //   playlists_paint.rs   draws them
+//   folders.rs       your own folders, and saving them
+//   spotify_folders.rs  reads the folders you made in Spotify, to copy them
 //   settings.rs      small choices we remember
 //   spotify_app.rs   finds and opens the Spotify app
 //   account.rs   signs in to your Spotify account, for playlists
@@ -38,6 +40,7 @@ mod buttons;
 mod canvas;
 mod clipboard;
 mod cover;
+mod folders;
 mod media;
 mod paint;
 mod panel;
@@ -48,6 +51,7 @@ mod settings;
 mod setup;
 mod setup_paint;
 mod spotify_app;
+mod spotify_folders;
 mod startup;
 mod window;
 mod worker;

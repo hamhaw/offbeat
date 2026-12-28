@@ -263,13 +263,6 @@ pub fn play(uri: &str, waiting: impl Fn()) -> Result<()> {
 /// Finds Spotify's number for this PC, or `None` if Spotify isn't ready here.
 fn find_this_pc() -> Result<Option<String>> {
     let (status, answer) = ask(HttpMethod::Get()?, DEVICES_PAGE, None)?;
-    // Older sign-ins were made before we asked for this permission.
-    if status == HttpStatusCode::Forbidden && reason(&answer).contains("scope") {
-        return Err(Error::new(
-            ENDED,
-            "We need one more permission. Please sign in again.",
-        ));
-    }
     check(status, &answer)?;
     let pc_name = std::env::var("COMPUTERNAME").unwrap_or_default();
     pick_device(&answer, &pc_name)
@@ -393,7 +386,17 @@ fn check(status: HttpStatusCode, answer: &JsonObject) -> Result<()> {
     if status == HttpStatusCode::Unauthorized {
         forget_short_key(); // so that the next try gets a new one
     }
-    Err(problem(&format!("Spotify said no: {}", reason(answer))))
+    let reason = reason(answer);
+    // An older sign-in may be from before we asked for all of our permissions.
+    // Spotify has two ways of saying so.
+    let lower = reason.to_lowercase();
+    if lower.contains("permissions missing") || lower.contains("client scope") {
+        return Err(Error::new(
+            ENDED,
+            "We need one more permission. Please sign in again.",
+        ));
+    }
+    Err(problem(&format!("Spotify said no: {reason}")))
 }
 
 /// Spotify's own words for why it refused.
@@ -582,6 +585,19 @@ fn problem(message: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asks_you_to_sign_in_again_for_a_new_permission() {
+        let kind = |status, message: &str| {
+            let text = format!(r#"{{"error":{{"message":"{message}"}}}}"#);
+            let answer = JsonObject::Parse(&HSTRING::from(text)).unwrap();
+            check(status, &answer).unwrap_err().code()
+        };
+        let (no_key, not_allowed) = (HttpStatusCode::Unauthorized, HttpStatusCode::Forbidden);
+        assert_eq!(kind(no_key, "Permissions missing"), ENDED);
+        assert_eq!(kind(not_allowed, "Insufficient client scope"), ENDED);
+        assert_eq!(kind(not_allowed, "Premium required"), E_FAIL);
+    }
 
     #[test]
     fn scrambles_like_the_official_example() {

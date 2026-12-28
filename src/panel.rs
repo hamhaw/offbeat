@@ -19,13 +19,13 @@ use windows::Win32::UI::Input::{
     RIDEV_INPUTSINK, RIDEV_REMOVE, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetForegroundWindow,
-    GetWindowRect, IDC_ARROW, KillTimer, LoadCursorW, PostMessageW, RI_MOUSE_LEFT_BUTTON_DOWN,
-    RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, RegisterClassW, SW_SHOWNOACTIVATE,
-    SetForegroundWindow, SetTimer, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED,
-    WM_CHAR, WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCaretBlinkTime, GetCursorPos,
+    GetForegroundWindow, GetWindowRect, IDC_ARROW, KillTimer, LoadCursorW, PostMessageW,
+    RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN,
+    RegisterClassW, SW_SHOWNOACTIVATE, SetForegroundWindow, SetTimer, ShowWindow, WA_INACTIVE,
+    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -34,7 +34,7 @@ use crate::buttons::{Button, FADE_SECONDS, fade_buttons};
 use crate::media::NowPlaying;
 use crate::paint::Motion;
 use crate::panel_paint::{PANEL_BUTTONS, PANEL_HEIGHT, PANEL_WIDTH, PanelPainter};
-use crate::playlists;
+use crate::playlists::{self, Item, Page, PageButton};
 use crate::settings;
 use crate::setup::{self, Press};
 use crate::spotify_app;
@@ -52,8 +52,9 @@ const BACKSPACE: u16 = 8;
 const ENTER: u16 = 13;
 const CTRL_BACKSPACE: u16 = 127;
 
-// Our number for the timer that fades the buttons.
+// Our numbers for the timers that fade the buttons, and blink the typing marker.
 const FADE_TIMER: usize = 1;
+const BLINK_TIMER: usize = 2;
 
 /// The space between the panel and the taskbar, at 100% display scaling.
 const GAP: i32 = 8;
@@ -80,6 +81,23 @@ struct Glide {
     has_moved: bool,
 }
 
+/// How far you have to move a row before that counts as dragging it, so that a
+/// slightly shaky click is still a click.
+const DRAG_AFTER: f32 = 5.0;
+/// Holding a row this close to the top or bottom of the list scrolls it.
+const DRAG_EDGE: f32 = 20.0;
+/// How many steps a second that goes, for each step past there.
+const DRAG_SCROLL_SPEED: f32 = 25.0;
+
+/// A folder or playlist that you're holding the mouse button down on.
+struct HeldRow {
+    item: Item,
+    // How far down the panel you pressed, and where the mouse is now.
+    start: f32,
+    now: f32,
+    has_moved: bool,
+}
+
 /// What the panel remembers while it's open.
 struct Panel {
     window: HWND,
@@ -101,6 +119,7 @@ struct Panel {
     // How far down the scrollbar you're holding it, while you drag it.
     grip: Option<f32>,
     glide: Option<Glide>,
+    held_row: Option<HeldRow>,
     // Whether this click only stopped a glide, so it shouldn't do anything else.
     skip_click: bool,
     // The first half of an emoji. Windows sends those in two parts.
@@ -127,7 +146,7 @@ pub fn toggle(bar: HWND, taskbar: HWND, last_used: HWND, song: Option<&NowPlayin
         let panel = panel.insert(Panel::new(bar, taskbar, last_used)?);
         report(panel.painter.set_song(song));
         // Start with the whole list each time.
-        playlists::clear_filter();
+        playlists::start_over();
         let was_open = settings::remembers_playlists() && settings::were_playlists_open();
         if setup::is_connected() && (was_open || song.is_none()) {
             // With nothing playing, the playlists are what you're most likely to
@@ -242,6 +261,7 @@ impl Panel {
                 last_fade: Instant::now(),
                 grip: None,
                 glide: None,
+                held_row: None,
                 skip_click: false,
                 half_letter: None,
             })
@@ -297,8 +317,9 @@ impl Panel {
             self.painter.slide_to(side)?;
         }
         // While the side moves, it gets drawn anyway.
-        let has_glided = self.glide_step(seconds)?;
-        let is_scrolling = playlists::scroll_step(seconds) || has_glided;
+        let has_glided = self.glide_step(seconds)? || self.drag_step(seconds);
+        let has_slid = playlists::slide_step(seconds);
+        let is_scrolling = playlists::scroll_step(seconds) || has_glided || has_slid;
         if is_scrolling && !side_moved && side > 0.0 {
             self.painter.redraw_side()?;
         }
@@ -308,7 +329,8 @@ impl Panel {
         }
 
         let side_done = side == if side_open { 1.0 } else { 0.0 };
-        let is_still = !is_scrolling && self.glide.is_none();
+        let is_dragging = self.held_row.as_ref().is_some_and(|held| held.has_moved);
+        let is_still = !is_scrolling && self.glide.is_none() && !is_dragging;
         if shown == 1.0 && !self.is_closing && side_done && is_still {
             return Ok(());
         }
@@ -371,10 +393,14 @@ impl Panel {
         if let Some(grip) = self.grip {
             return self.drag_bar(y, grip);
         }
+        if self.held_row.is_some() {
+            return self.move_row(y);
+        }
         if self.glide.is_some() {
             return Ok(()); // `glide_step` follows the mouse by itself
         }
-        self.point_at_filter(self.painter.is_on_filter(x, y))?;
+        self.point_at_text(self.painter.is_on_text(x, y))?;
+        self.point_at_page_button(self.painter.page_button_at(x, y))?;
         self.point_at_bar(self.painter.is_on_bar(x, y))?;
         self.point_at_line(self.painter.is_on_line(x, y))?;
         self.point_at_setup(self.painter.press_at(x, y))?;
@@ -383,7 +409,8 @@ impl Panel {
     }
 
     fn mouse_left(&mut self) -> Result<()> {
-        self.point_at_filter(false)?;
+        self.point_at_text(false)?;
+        self.point_at_page_button(None)?;
         self.point_at_bar(false)?;
         self.point_at_line(false)?;
         self.point_at_setup(None)?;
@@ -424,25 +451,61 @@ impl Panel {
         self.animate()
     }
 
-    /// Lights up the filter's box when the mouse is on it.
-    fn point_at_filter(&mut self, on_filter: bool) -> Result<()> {
-        if on_filter == self.painter.list.is_filter_lit {
+    /// Lights up the button by the list that's under the mouse.
+    fn point_at_page_button(&mut self, button: Option<PageButton>) -> Result<()> {
+        if button == self.painter.list.lit_button {
             return Ok(());
         }
-        self.painter.list.is_filter_lit = on_filter;
-        if on_filter {
+        self.painter.list.lit_button = button;
+        if button.is_some() {
             ask_about_leaving(self.window)?;
         }
         self.redraw_list()
     }
 
-    /// Starts or stops sending what you type to the filter.
+    /// Lights up the text box when the mouse is on it.
+    fn point_at_text(&mut self, on_text: bool) -> Result<()> {
+        if on_text == self.painter.list.is_text_lit {
+            return Ok(());
+        }
+        self.painter.list.is_text_lit = on_text;
+        if on_text {
+            ask_about_leaving(self.window)?;
+        }
+        self.redraw_list()
+    }
+
+    /// Starts or stops sending what you type to the text box.
     fn set_typing(&mut self, is_typing: bool) -> Result<()> {
         if is_typing == self.painter.list.is_typing {
             return Ok(());
         }
         self.painter.list.is_typing = is_typing;
         self.half_letter = None;
+        if is_typing {
+            self.restart_blink();
+        } else {
+            let _ = unsafe { KillTimer(Some(self.window), BLINK_TIMER) };
+        }
+        self.redraw_list()
+    }
+
+    /// Shows the typing marker, and starts counting down to its next blink. Each
+    /// key you press does this, so that it stays visible while you type.
+    fn restart_blink(&mut self) {
+        self.painter.list.is_marker_on = true;
+        unsafe {
+            // This speed is one of your Windows settings. You can also switch
+            // blinking off there, and then this gives the highest number.
+            let time = GetCaretBlinkTime();
+            if time != 0 && time != u32::MAX {
+                SetTimer(Some(self.window), BLINK_TIMER, time, None);
+            }
+        }
+    }
+
+    fn blink(&mut self) -> Result<()> {
+        self.painter.list.is_marker_on = !self.painter.list.is_marker_on;
         self.redraw_list()
     }
 
@@ -491,7 +554,8 @@ impl Panel {
         let Some(place) = self.painter.on_list(x, y) else {
             return Ok(());
         };
-        let is_dragging = self.grip.is_some() || self.painter.dragged.is_some();
+        let is_dragging =
+            self.grip.is_some() || self.painter.dragged.is_some() || self.held_row.is_some();
         if is_dragging || playlists::scrollbar().is_none() {
             return Ok(());
         }
@@ -583,8 +647,11 @@ impl Panel {
         if self.skip_click {
             return self.stop_glide();
         }
-        // Clicking the filter's box starts typing, and anywhere else stops it.
-        self.set_typing(self.painter.is_on_filter(x, y))?;
+        // Clicking the text box starts typing, and anywhere else stops it.
+        self.set_typing(self.painter.is_on_text(x, y))?;
+        if self.hold_row(x, y) {
+            return Ok(());
+        }
         let on_bar = self.painter.is_on_bar(x, y);
         if !on_bar && !self.painter.is_on_line(x, y) {
             return Ok(());
@@ -595,6 +662,61 @@ impl Panel {
             return self.grab_bar(y);
         }
         self.drag_line(x)
+    }
+
+    /// Takes hold of the row at this spot. Says whether there was one to drag.
+    fn hold_row(&mut self, x: i32, y: i32) -> bool {
+        self.painter.mouse = Some((x, y));
+        let Some(pointed) = self.painter.row_under_mouse() else {
+            return false;
+        };
+        if !playlists::can_drag(pointed.item) {
+            return false;
+        }
+        let height = self.painter.height_at(y);
+        self.held_row = Some(HeldRow {
+            item: pointed.item,
+            start: height,
+            now: height,
+            has_moved: false,
+        });
+        unsafe { SetCapture(self.window) };
+        true
+    }
+
+    /// Notices where you're moving the row. `drag_step` then moves it, once for
+    /// each picture, as the mouse can move more often than that.
+    fn move_row(&mut self, y: i32) -> Result<()> {
+        let height = self.painter.height_at(y);
+        let Some(held) = &mut self.held_row else {
+            return Ok(());
+        };
+        held.now = height;
+        if !held.has_moved {
+            if (held.now - held.start).abs() < DRAG_AFTER {
+                return Ok(());
+            }
+            held.has_moved = true;
+            playlists::lift(held.item, held.start);
+            self.painter.mouse = None; // don't light up the rows it passes
+            playlists::put_away_message();
+        }
+        self.animate()
+    }
+
+    /// Moves the row you're holding to the mouse. Near the top or bottom of the
+    /// list, this scrolls too. Says whether anything moved.
+    fn drag_step(&mut self, seconds: f32) -> bool {
+        let Some(held) = self.held_row.as_ref().filter(|held| held.has_moved) else {
+            return false;
+        };
+        let top = playlists::LIST_TOP + DRAG_EDGE;
+        let bottom = playlists::LIST_TOP + playlists::list_height() - DRAG_EDGE;
+        // How far it's past one of those. In between, this is 0.
+        let past = held.now - held.now.clamp(top, bottom);
+        let has_scrolled =
+            past != 0.0 && playlists::scroll_dragged(past * DRAG_SCROLL_SPEED * seconds);
+        playlists::drag(held.now) || has_scrolled
     }
 
     fn drag_line(&mut self, x: i32) -> Result<()> {
@@ -610,6 +732,11 @@ impl Panel {
     /// stays where you dragged it to.
     fn cancel_drag(&mut self) -> Result<()> {
         self.grip = None;
+        if self.held_row.take().is_some() {
+            playlists::stop_dragging();
+            self.skip_click = true; // letting go now shouldn't open anything
+            return self.animate();
+        }
         if self.glide.as_ref().is_some_and(|glide| glide.is_held) {
             return self.stop_glide();
         }
@@ -619,42 +746,52 @@ impl Panel {
         self.tell_bar(PANEL_CHANGED, 0)
     }
 
-    /// Escape stops a drag or glide if there is one, then empties the filter, and
-    /// closes the panel if there was nothing else to do.
+    /// Escape undoes one thing at a time: a drag or glide, then typing, then
+    /// another page, then the filter. With nothing left, it closes the panel.
     fn escape(&mut self) -> Result<()> {
         if self.glide.is_some() {
             return self.stop_glide();
         }
-        if self.painter.dragged.is_some() || self.grip.is_some() {
+        if self.painter.dragged.is_some() || self.grip.is_some() || self.held_row.is_some() {
             return self.cancel_drag();
         }
-        let was_typing = self.painter.list.is_typing;
-        if playlists::clear_filter() || was_typing {
-            self.painter.list.is_typing = false;
+        if self.painter.list.is_typing {
+            // A folder's name stays, so that you don't lose it by accident.
+            if playlists::page() == Page::List {
+                playlists::clear_text();
+            }
+            return self.set_typing(false);
+        }
+        if playlists::go_back() || playlists::clear_text() {
             return self.redraw_list();
         }
         self.close()
     }
 
-    /// Whether the keyboard is for the filter right now.
+    /// Whether the keyboard is for the text box right now.
     fn can_type(&self) -> bool {
         self.painter.list.is_typing && setup::shows_list() && !self.is_closing
     }
 
-    /// Filters the list by what you type, and plays the selected one on Enter.
+    /// Puts what you type in the text box, or does what Enter is for.
     fn type_letter(&mut self, code: u16) -> Result<()> {
         if !self.can_type() {
             return Ok(());
         }
         self.stop_glide()?;
+        self.restart_blink();
         match code {
             BACKSPACE => playlists::delete_letter(),
             CTRL_BACKSPACE => {
-                playlists::clear_filter();
+                playlists::clear_text();
             }
             ENTER => {
-                if let Some(index) = playlists::selected() {
+                let page = playlists::page();
+                if let Some(index) = playlists::press_enter() {
                     playlists::play(index, self.bar);
+                }
+                if playlists::page() != page {
+                    return self.set_typing(false); // that text box has gone
                 }
             }
             _ => {
@@ -686,6 +823,14 @@ impl Panel {
             // You may have let go somewhere else.
             return self.point_at_bar(self.painter.is_on_bar(x, y));
         }
+        // If it hasn't moved, this is a normal click.
+        if self.held_row.take().is_some_and(|held| held.has_moved) {
+            playlists::drag(self.painter.height_at(y));
+            playlists::drop_dragged();
+            self.painter.mouse = Some((x, y));
+            self.redraw_list()?;
+            return self.animate();
+        }
         if self.skip_click {
             self.skip_click = false;
             return Ok(());
@@ -709,7 +854,7 @@ impl Panel {
         if self.painter.side_open {
             setup::opened(self.bar);
         } else {
-            playlists::clear_filter();
+            playlists::start_over();
         }
         report(settings::save_playlists_open(self.painter.side_open));
         // The button looks different now.
@@ -728,10 +873,18 @@ impl Panel {
         }
         self.painter.mouse = Some((x, y));
         if let Some(pointed) = self.painter.row_under_mouse() {
-            let is_double = playlists::click(pointed.row);
-            if is_double || pointed.on_play {
-                playlists::play(pointed.row, self.bar);
+            let is_double = playlists::click(pointed.item);
+            if let Item::Playlist(index) = pointed.item
+                && (is_double || pointed.on_play)
+            {
+                playlists::play(index, self.bar);
             }
+            return self.tell_bar(PANEL_CHANGED, 0);
+        }
+        if let Some(button) = self.painter.page_button_at(x, y) {
+            playlists::press_button(button, self.bar);
+            // The page may be different now, with other buttons.
+            self.painter.list.lit_button = self.painter.page_button_at(x, y);
             return self.tell_bar(PANEL_CHANGED, 0);
         }
         if self.painter.is_on_open(x, y) {
@@ -750,6 +903,22 @@ impl Panel {
             Some(index) => self.tell_bar(PANEL_PRESSED, index),
             None => Ok(()),
         }
+    }
+
+    /// Opens the page for moving a playlist or changing a folder.
+    fn right_click(&mut self, x: i32, y: i32) -> Result<()> {
+        if self.glide.is_some() {
+            return self.stop_glide();
+        }
+        if self.grip.is_some() || self.painter.dragged.is_some() || self.held_row.is_some() {
+            return Ok(());
+        }
+        self.set_typing(false)?;
+        self.painter.mouse = Some((x, y));
+        if let Some(pointed) = self.painter.row_under_mouse() {
+            playlists::right_click(pointed.item);
+        }
+        self.tell_bar(PANEL_CHANGED, 0)
     }
 
     fn tell_bar(&self, message: u32, number: usize) -> Result<()> {
@@ -911,7 +1080,11 @@ extern "system" fn handle_message(
                 LRESULT(0)
             }
             WM_TIMER => {
-                with_panel(Panel::fade);
+                with_panel(if wparam.0 == BLINK_TIMER {
+                    Panel::blink
+                } else {
+                    Panel::fade
+                });
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
@@ -934,7 +1107,7 @@ extern "system" fn handle_message(
                 LRESULT(0)
             }
             WM_RBUTTONDOWN => {
-                with_panel(Panel::stop_glide);
+                with_panel(|panel| panel.right_click(mouse_x(lparam), mouse_y(lparam)));
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
