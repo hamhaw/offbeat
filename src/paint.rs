@@ -4,16 +4,18 @@
 // The taskbar hides anything drawn straight into a window on top of it. So we
 // draw a picture in memory, then hand Windows the finished picture to show.
 
+use std::cell::OnceCell;
+
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
+    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_CAP_STYLE_ROUND,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget,
-    ID2D1Factory, ID2D1StrokeStyle,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
+    ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -113,28 +115,20 @@ pub struct Change {
 /// The buttons in order, from left to right.
 pub const BUTTONS: [Button; 3] = [Button::Previous, Button::PlayPause, Button::Next];
 
-// Each icon is a list of straight lines on a 12 by 12 grid, where 0, 0 is the
-// top left. One line is: from x, from y, to x, to y.
-type Line = [f32; 4];
-const PREVIOUS_ICON: &[Line] = &[
-    [1.5, 1.5, 1.5, 10.5],
-    [10.5, 1.5, 4.0, 6.0],
-    [4.0, 6.0, 10.5, 10.5],
-    [10.5, 10.5, 10.5, 1.5],
+// Each icon is a list of shapes on a 12 by 12 grid, where 0, 0 is the top left.
+// A shape is a list of points (x, y) joined by straight lines. If it ends where
+// it began, all of its corners come out sharp.
+type Shape = &'static [[f32; 2]];
+const PREVIOUS_ICON: &[Shape] = &[
+    &[[1.5, 1.5], [1.5, 10.5]],
+    &[[10.5, 1.5], [4.0, 6.0], [10.5, 10.5], [10.5, 1.5]],
 ];
-const PLAY_ICON: &[Line] = &[
-    [3.0, 1.0, 10.5, 6.0],
-    [10.5, 6.0, 3.0, 11.0],
-    [3.0, 11.0, 3.0, 1.0],
+const PLAY_ICON: &[Shape] = &[&[[3.0, 1.0], [10.5, 6.0], [3.0, 11.0], [3.0, 1.0]]];
+const PAUSE_ICON: &[Shape] = &[&[[3.5, 1.5], [3.5, 10.5]], &[[8.5, 1.5], [8.5, 10.5]]];
+const NEXT_ICON: &[Shape] = &[
+    &[[1.5, 1.5], [8.0, 6.0], [1.5, 10.5], [1.5, 1.5]],
+    &[[10.5, 1.5], [10.5, 10.5]],
 ];
-const PAUSE_ICON: &[Line] = &[[3.5, 1.5, 3.5, 10.5], [8.5, 1.5, 8.5, 10.5]];
-const NEXT_ICON: &[Line] = &[
-    [1.5, 1.5, 8.0, 6.0],
-    [8.0, 6.0, 1.5, 10.5],
-    [1.5, 10.5, 1.5, 1.5],
-    [10.5, 1.5, 10.5, 10.5],
-];
-
 /// Turns a web colour like 0xf2f1ee into what Direct2D wants: red, green and
 /// blue as numbers from 0 to 1.
 const fn color(hex: u32) -> D2D1_COLOR_F {
@@ -185,8 +179,8 @@ pub struct Painter {
     area: RECT,
     writer: IDWriteFactory5,
     fonts: IDWriteFontCollection1,
-    // Gives the icons' lines rounded ends, so their corners join neatly.
-    round_ends: ID2D1StrokeStyle,
+    // Makes the icons' shapes.
+    factory: ID2D1Factory,
     current: Option<PreparedSong>,
     // The song before, kept only while it slides away.
     old: Option<PreparedSong>,
@@ -235,15 +229,7 @@ impl Painter {
             let memory = CreateCompatibleDC(None);
             SelectObject(memory, picture.into());
 
-            let ends = D2D1_STROKE_STYLE_PROPERTIES {
-                startCap: D2D1_CAP_STYLE_ROUND,
-                endCap: D2D1_CAP_STYLE_ROUND,
-                ..Default::default()
-            };
-            let round_ends = factory.CreateStrokeStyle(&ends, None)?;
-
-            let writer: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let fonts = load_font(&writer)?;
+            let (writer, fonts) = text_tools()?;
             let scale = dpi / 96.0;
             Ok(Painter {
                 window,
@@ -253,7 +239,7 @@ impl Painter {
                 area,
                 writer,
                 fonts,
-                round_ends,
+                factory,
                 current: None,
                 old: None,
                 width: area.right as f32 / scale,
@@ -348,11 +334,23 @@ impl Painter {
             // Always finish the drawing, even if part of it failed.
             self.canvas.EndDraw(None, None)?;
             drawn?;
-            self.show()
+            self.show(None, 1.0)
         }
     }
 
-    /// Draws a small bracket in each corner of the bar.
+    /// Draws the panel's picture, ready for `show`.
+    pub fn draw_panel(&self) -> Result<()> {
+        unsafe {
+            self.canvas.BindDC(self.memory, &self.area)?;
+            self.canvas.BeginDraw();
+            self.canvas.Clear(Some(&BACKGROUND));
+            let drawn = self.draw_corners();
+            self.canvas.EndDraw(None, None)?;
+            drawn
+        }
+    }
+
+    /// Draws a small bracket in each corner of the window.
     fn draw_corners(&self) -> Result<()> {
         // Lines are drawn around their middle, so half a pixel keeps them sharp.
         let near = CORNER_GAP + 0.5;
@@ -549,7 +547,7 @@ impl Painter {
 
     /// Draws one button. With a `glow` of 0 it's a plain icon, with 1 it's a
     /// solid block with a dark icon, and in between it's partway there.
-    fn draw_button(&self, icon: &[Line], left: f32, glow: f32) -> Result<()> {
+    fn draw_button(&self, icon: &[Shape], left: f32, glow: f32) -> Result<()> {
         unsafe {
             if glow > 0.0 {
                 let block_left = left + (BUTTON_WIDTH - BLOCK_SIZE) / 2.0;
@@ -571,34 +569,52 @@ impl Painter {
             // Put the icon in the middle of the button.
             let x = left + (BUTTON_WIDTH - ICON_SIZE) / 2.0;
             let y = (self.height - ICON_SIZE) / 2.0;
-            for [from_x, from_y, to_x, to_y] in icon {
-                self.canvas.DrawLine(
-                    Vector2 {
-                        x: x + from_x,
-                        y: y + from_y,
-                    },
-                    Vector2 {
-                        x: x + to_x,
-                        y: y + to_y,
-                    },
-                    &brush,
-                    ICON_THICKNESS,
-                    &self.round_ends,
-                );
+            for shape in icon {
+                self.draw_shape(shape, x, y, &brush)?;
             }
         }
         Ok(())
     }
 
-    /// Hands the finished picture to Windows.
-    fn show(&self) -> Result<()> {
+    /// Draws the outline of one shape, with its grid's top left at `x`, `y`.
+    fn draw_shape(&self, shape: Shape, x: f32, y: f32, brush: &ID2D1SolidColorBrush) -> Result<()> {
+        // `[first, .., last]` looks at both ends of the list at once.
+        let [first, .., last] = shape else {
+            return Ok(()); // one point isn't enough for a line
+        };
+        let place = |point: &[f32; 2]| Vector2 {
+            x: x + point[0],
+            y: y + point[1],
+        };
+        let end = if first == last {
+            D2D1_FIGURE_END_CLOSED
+        } else {
+            D2D1_FIGURE_END_OPEN
+        };
+        unsafe {
+            let outline = self.factory.CreatePathGeometry()?;
+            let pen = outline.Open()?;
+            pen.BeginFigure(place(first), D2D1_FIGURE_BEGIN_HOLLOW);
+            for point in &shape[1..] {
+                pen.AddLine(place(point));
+            }
+            pen.EndFigure(end);
+            pen.Close()?;
+            self.canvas
+                .DrawGeometry(&outline, brush, ICON_THICKNESS, None);
+        }
+        Ok(())
+    }
+    /// Hands the finished picture to Windows. `position` can move the window too,
+    /// and `solid` fades it, from 0 (invisible) to 1.
+    pub fn show(&self, position: Option<POINT>, solid: f32) -> Result<()> {
         let size = SIZE {
             cx: self.area.right,
             cy: self.area.bottom,
         };
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
-            SourceConstantAlpha: 255,
+            SourceConstantAlpha: (solid * 255.0) as u8,
             AlphaFormat: AC_SRC_ALPHA as u8,
             ..Default::default()
         };
@@ -606,7 +622,7 @@ impl Painter {
             UpdateLayeredWindow(
                 self.window,
                 None,
-                None,
+                position.as_ref().map(|position| position as *const POINT),
                 Some(&size),
                 Some(self.memory),
                 Some(&POINT::default()),
@@ -684,6 +700,26 @@ impl Drop for Painter {
             let _ = DeleteObject(self.picture.into());
         }
     }
+}
+
+/// What we need for writing text: DirectWrite itself, and our font.
+type TextTools = (IDWriteFactory5, IDWriteFontCollection1);
+
+thread_local! {
+    // Empty until it's first needed. The bar and the panel share it, so opening
+    // the panel doesn't load the font again.
+    static TEXT_TOOLS: OnceCell<TextTools> = const { OnceCell::new() };
+}
+
+fn text_tools() -> Result<TextTools> {
+    TEXT_TOOLS.with(|tools| {
+        if let Some(tools) = tools.get() {
+            return Ok(tools.clone()); // only copies the links, not the font
+        }
+        let writer: IDWriteFactory5 = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let fonts = load_font(&writer)?;
+        Ok(tools.get_or_init(|| (writer, fonts)).clone())
+    })
 }
 
 /// Makes the font inside our .exe available to DirectWrite.

@@ -31,6 +31,7 @@ use windows::core::{PCWSTR, Result, w};
 use crate::app::report;
 use crate::media::{Action, NowPlaying, Progress};
 use crate::paint::{BUTTONS, Button, Change, Motion, Painter};
+use crate::panel;
 use crate::worker::{News, Worker};
 
 // Our own message, sent when the worker has news about the song. Windows keeps
@@ -236,6 +237,7 @@ fn attach(window: HWND, taskbar: HWND) -> Result<()> {
 
 /// Takes the bar off the taskbar, if it's there.
 pub fn close_bar() {
+    panel::close_now();
     if let Some(bar) = BAR.take() {
         // This fails if the taskbar already took the bar with it. That's fine.
         let _ = unsafe { DestroyWindow(bar.window) };
@@ -505,6 +507,7 @@ impl Bar {
         spot.x = slide.from + (distance * eased).round() as i32;
         self.x = spot.x;
         move_to(self.window, &spot)?;
+        panel::follow_bar();
 
         if done == 1.0 {
             self.slide = None;
@@ -652,8 +655,8 @@ impl Bar {
         }
     }
 
-    /// Does what the button at this spot is for.
-    fn click(&mut self, x: i32) {
+    /// Does what the button at this spot is for. Anywhere else opens the panel.
+    fn click(&mut self, x: i32) -> Result<()> {
         let button = self.button_at(x);
         // Remember which way we're going, for when the new song arrives.
         match button {
@@ -665,8 +668,14 @@ impl Bar {
             Some(Button::Previous) => self.worker.ask(Action::Previous),
             Some(Button::PlayPause) => self.worker.ask(Action::Toggle),
             Some(Button::Next) => self.worker.ask(Action::Next),
-            None => {}
+            // There's nothing to show while Spotify is closed.
+            None if self.song.is_none() => {}
+            None => {
+                panel::toggle(self.window, self.taskbar, self.last_used)?;
+                self.remember_focus(); // it has just changed
+            }
         }
+        Ok(())
     }
 
     fn paint(&mut self) -> Result<()> {
@@ -774,10 +783,7 @@ extern "system" fn handle_message(
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                with_bar(|bar| {
-                    bar.click(mouse_x(lparam));
-                    Ok(())
-                });
+                with_bar(|bar| bar.click(mouse_x(lparam)));
                 LRESULT(0)
             }
             // Don't make the bar or the taskbar the active window when clicked.

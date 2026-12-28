@@ -10,7 +10,8 @@
 // This file reads the command. The other files are:
 //   app.rs       keeps the app running: the icon by the clock and its menu
 //   window.rs    the bar on the taskbar
-//   paint.rs     draws the bar
+//   panel.rs     the panel that opens above it
+//   paint.rs     draws them both
 //   cover.rs     gets the album cover ready to draw
 //   media.rs     talks to Spotify
 //   worker.rs    waits for Spotify, so the bar doesn't have to
@@ -24,6 +25,7 @@ mod app;
 mod cover;
 mod media;
 mod paint;
+mod panel;
 mod startup;
 mod window;
 mod worker;
