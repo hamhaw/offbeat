@@ -3,15 +3,19 @@
 //   cargo run              shows the current song
 //   cargo run -- pause     pauses it
 //   cargo run -- watch     stays open and prints each new song
+//   cargo run -- bar       shows the bar (right-click it to close)
 //
 // The other commands are play, toggle, next, previous, repeat and shuffle.
 //
-// This file reads the command. The code that talks to Spotify is in media.rs.
+// This file reads the command. The code that talks to Spotify is in media.rs,
+// and the bar on screen is in window.rs.
 
-// Tells Rust to include the file media.rs.
+// Tells Rust to include the files media.rs and window.rs.
 mod media;
+mod window;
 
 use media::{Action, send, show_now_playing, watch};
+use window::show_bar;
 
 fn main() {
     // The word typed after `cargo run --`, or empty text if there wasn't one.
@@ -20,6 +24,7 @@ fn main() {
     let result = match command.as_str() {
         "" => show_now_playing(),
         "watch" => watch(),
+        "bar" => show_bar(),
         "play" => send(Action::Play),
         "pause" => send(Action::Pause),
         "toggle" => send(Action::Toggle),
