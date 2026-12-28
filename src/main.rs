@@ -7,11 +7,12 @@
 //
 // The other commands are play, toggle, next, previous, repeat and shuffle.
 //
-// This file reads the command. The code that talks to Spotify is in media.rs,
-// and the bar on screen is in window.rs.
+// This file reads the command. The code that talks to Spotify is in media.rs, the bar on screen
+// is in window.rs, and its drawing is in paint.rs.
 
-// Tells Rust to include the files media.rs and window.rs.
+// Tells Rust to include our other files.
 mod media;
+mod paint;
 mod window;
 
 use media::{Action, send, show_now_playing, watch};

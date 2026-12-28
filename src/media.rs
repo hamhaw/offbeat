@@ -8,21 +8,24 @@
 use std::sync::mpsc;
 
 use windows::Foundation::TypedEventHandler;
-use windows::Media::Control::{
-    // These Windows names are very long, so we give them shorter ones.
+pub use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as SessionManager,
+};
+use windows::Media::Control::{
+    // These Windows names are very long, so we give them shorter ones.
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
 };
 use windows::Media::MediaPlaybackAutoRepeatMode as RepeatMode;
 use windows::core::Result;
 
 /// The details we care about for one song.
-struct NowPlaying {
-    title: String,
-    artist: String,
-    album: String,
-    is_playing: bool,
+#[derive(PartialEq)] // lets us compare two songs with ==
+pub struct NowPlaying {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub is_playing: bool,
 }
 
 /// Everything we can ask Spotify to do.
@@ -65,20 +68,11 @@ pub fn watch() -> Result<()> {
     // `receiver` waits for one to arrive.
     let (sender, receiver) = mpsc::channel();
 
-    // Ask Windows to post a note whenever the song changes.
-    let song_sender = sender.clone();
-    session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
-        // Sending only fails if we've stopped listening, so ignore that.
-        let _ = song_sender.send(());
-        Ok(())
-    }))?;
-
-    // Ask Windows to post a note whenever it's paused or played.
-    let playback_sender = sender.clone();
-    session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-        let _ = playback_sender.send(());
-        Ok(())
-    }))?;
+    // Ask Windows to post a note whenever something changes. Sending only fails
+    // if we've stopped listening, so ignore that.
+    on_song_change(&session, move || {
+        let _ = sender.send(());
+    })?;
 
     let mut last_line = String::new();
     loop {
@@ -96,6 +90,40 @@ pub fn watch() -> Result<()> {
             return Ok(());
         }
     }
+}
+
+/// Runs `notify` whenever the song changes, or it's paused or played.
+///
+/// This only works for as long as `session` is kept, so hold on to it.
+pub fn on_song_change<F>(session: &Session, notify: F) -> Result<()>
+where
+    F: Fn() + Clone + Send + Sync + 'static,
+{
+    let song_notify = notify.clone();
+    session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+        song_notify();
+        Ok(())
+    }))?;
+
+    session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+        notify();
+        Ok(())
+    }))?;
+    Ok(())
+}
+
+/// Runs `notify` whenever an app starts or stops showing media, which is how we
+/// find out that Spotify was opened or closed. Hold on to the result, as above.
+pub fn on_apps_change<F>(notify: F) -> Result<SessionManager>
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    let manager = SessionManager::RequestAsync()?.join()?;
+    manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
+        notify();
+        Ok(())
+    }))?;
+    Ok(manager)
 }
 
 /// Sends one action to Spotify and prints what happened.
@@ -148,7 +176,7 @@ pub fn send(action: Action) -> Result<()> {
 }
 
 /// Reads the current song from Spotify, or `None` if Spotify wasn't found.
-fn get_now_playing() -> Result<Option<NowPlaying>> {
+pub fn get_now_playing() -> Result<Option<NowPlaying>> {
     // If Spotify wasn't found, there is no song to read, so stop here.
     let Some(session) = find_spotify()? else {
         return Ok(None);
@@ -170,7 +198,7 @@ fn get_now_playing() -> Result<Option<NowPlaying>> {
 /// - `Ok(Some(session))`: Spotify was found
 /// - `Ok(None)`: nothing went wrong, but Spotify wasn't in the list
 /// - `Err(error)`: Windows reported a problem
-fn find_spotify() -> Result<Option<Session>> {
+pub fn find_spotify() -> Result<Option<Session>> {
     // `join` waits for Windows to answer.
     // `?` means: if this failed, stop here and return the error.
     let manager = SessionManager::RequestAsync()?.join()?;
