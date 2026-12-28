@@ -4,7 +4,8 @@ use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::core::Result;
 
-use crate::canvas::{Canvas, MUTED, PreparedLine, TEXT, area, fade};
+use crate::buttons::{BLOCK_SIZE, Button, draw_button};
+use crate::canvas::{Canvas, MUTED, PreparedLine, Shape, TEXT, area, fade};
 use crate::media::{NowPlaying, Played};
 use crate::paint::Motion;
 
@@ -23,6 +24,20 @@ const ARTIST_TOP: f32 = 284.0;
 const ALBUM_TOP: f32 = 302.0;
 const PROGRESS_TOP: f32 = 328.0;
 const TIMES_TOP: f32 = 334.0;
+const BUTTONS_TOP: f32 = 352.0;
+
+/// From the left of one button to the left of the next, so that the first and
+/// last line up with the edges of the cover.
+const BUTTON_STEP: f32 = 43.0;
+
+/// The panel's buttons in order, from left to right.
+pub const PANEL_BUTTONS: [Button; 5] = [
+    Button::Shuffle,
+    Button::Previous,
+    Button::PlayPause,
+    Button::Next,
+    Button::Repeat,
+];
 
 /// A song that's ready to draw.
 struct PreparedSong {
@@ -37,6 +52,7 @@ struct PreparedSong {
 struct Look {
     scroll: f32,
     seconds: Option<i64>,
+    glow: [f32; PANEL_BUTTONS.len()],
 }
 
 pub struct PanelPainter {
@@ -44,6 +60,10 @@ pub struct PanelPainter {
     current: Option<PreparedSong>,
     // The song before, kept only while it slides away.
     old: Option<PreparedSong>,
+    // Each button's icon, and whether it's switched on.
+    buttons: Vec<(&'static [Shape], bool)>,
+    /// How lit up each button is by the mouse, from 0 to 1.
+    pub glow: [f32; PANEL_BUTTONS.len()],
     // What the picture shows now, or `None` if it needs drawing again.
     drawn: Option<Look>,
 }
@@ -54,13 +74,19 @@ impl PanelPainter {
             canvas: Canvas::new(window)?,
             current: None,
             old: None,
+            buttons: Vec::new(),
+            glow: [0.0; PANEL_BUTTONS.len()],
             drawn: None,
         })
     }
 
-    /// Gets a new song's text and cover ready.
+    /// Gets a new song's text, cover and buttons ready.
     pub fn set_song(&mut self, song: &NowPlaying) -> Result<()> {
         self.drawn = None;
+        self.buttons.clear();
+        for button in PANEL_BUTTONS {
+            self.buttons.push((button.icon(song), button.is_on(song)));
+        }
         let room = self.canvas.width - PADDING * 2.0;
         let line = |text: &str, size| self.canvas.prepare_line(text, size, room);
         let mut prepared = PreparedSong {
@@ -107,6 +133,7 @@ impl PanelPainter {
         let look = Look {
             scroll: motion.scroll,
             seconds: motion.progress.as_ref().map(|played| played.seconds),
+            glow: self.glow,
         };
         if motion.change.is_none() && self.drawn.as_ref() == Some(&look) {
             return Ok(false);
@@ -120,6 +147,7 @@ impl PanelPainter {
             if let Some(played) = &motion.progress {
                 self.draw_progress(played)?;
             }
+            self.draw_buttons()?;
             match &motion.change {
                 None => self.draw_details(&self.current, 0.0, 1.0, motion.scroll),
                 Some(change) => {
@@ -136,6 +164,30 @@ impl PanelPainter {
         // While songs are changing, every frame is different.
         self.drawn = motion.change.is_none().then_some(look);
         Ok(true)
+    }
+
+    /// Works out which button is at this spot, if any, in real pixels. The space
+    /// around each block counts too, so they're easy to hit.
+    pub fn button_at(&self, x: i32, y: i32) -> Option<Button> {
+        let gap = BUTTON_STEP - BLOCK_SIZE;
+        let from_first = x as f32 / self.canvas.scale - (PADDING - gap / 2.0);
+        let from_top = y as f32 / self.canvas.scale - (BUTTONS_TOP - gap / 2.0);
+        if from_first < 0.0 || !(0.0..BUTTON_STEP).contains(&from_top) {
+            return None;
+        }
+        let index = (from_first / BUTTON_STEP) as usize;
+        PANEL_BUTTONS.get(index).copied()
+    }
+
+    fn draw_buttons(&self) -> Result<()> {
+        let mut left = PADDING;
+        for ((icon, is_on), glow) in self.buttons.iter().zip(self.glow) {
+            // One that's switched on stays fully lit.
+            let glow = if *is_on { 1.0 } else { glow };
+            draw_button(&self.canvas, icon, left, BUTTONS_TOP, glow)?;
+            left += BUTTON_STEP;
+        }
+        Ok(())
     }
 
     pub fn show(&self, position: POINT, solid: f32) -> Result<()> {

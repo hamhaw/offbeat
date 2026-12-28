@@ -4,7 +4,8 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::core::Result;
 
-use crate::canvas::{BACKGROUND, Canvas, MUTED, PreparedLine, Shape, TEXT, area, fade, mix};
+use crate::buttons::{BLOCK_SIZE, Button, draw_button};
+use crate::canvas::{Canvas, MUTED, PreparedLine, TEXT, area, fade};
 use crate::media::{NowPlaying, Played};
 
 const PADDING: f32 = 12.0;
@@ -30,20 +31,8 @@ const CHANGE_DISTANCE: f32 = 24.0;
 
 /// How much room each button gets. All of it can be clicked.
 const BUTTON_WIDTH: f32 = 36.0;
-/// The solid block behind the button under the mouse. It's the same size as the
-/// cover, so it stays clear of the brackets and the progress line.
-const BLOCK_SIZE: f32 = COVER_SIZE;
 /// Space after the last button, so its block is as far from the edge as the cover.
 const BUTTONS_GAP: f32 = COVER_GAP - (BUTTON_WIDTH - BLOCK_SIZE) / 2.0;
-const ICON_SIZE: f32 = 12.0;
-
-/// The buttons on the bar.
-#[derive(Clone, Copy, PartialEq)] // lets us copy and compare them
-pub enum Button {
-    Previous,
-    PlayPause,
-    Next,
-}
 
 /// Everything on the bar that moves.
 pub struct Motion {
@@ -100,20 +89,8 @@ impl Change {
     }
 }
 
-/// The buttons in order, from left to right.
+/// The bar's buttons in order, from left to right.
 pub const BUTTONS: [Button; 3] = [Button::Previous, Button::PlayPause, Button::Next];
-
-// Each icon is a list of shapes on a 12 by 12 grid, where 0, 0 is the top left.
-const PREVIOUS_ICON: &[Shape] = &[
-    &[[1.5, 1.5], [1.5, 10.5]],
-    &[[10.5, 1.5], [4.0, 6.0], [10.5, 10.5], [10.5, 1.5]],
-];
-const PLAY_ICON: &[Shape] = &[&[[3.0, 1.0], [10.5, 6.0], [3.0, 11.0], [3.0, 1.0]]];
-const PAUSE_ICON: &[Shape] = &[&[[3.5, 1.5], [3.5, 10.5]], &[[8.5, 1.5], [8.5, 10.5]]];
-const NEXT_ICON: &[Shape] = &[
-    &[[1.5, 1.5], [8.0, 6.0], [1.5, 10.5], [1.5, 1.5]],
-    &[[10.5, 1.5], [10.5, 10.5]],
-];
 
 /// A song that's ready to draw.
 struct PreparedSong {
@@ -229,16 +206,12 @@ impl Painter {
             }
         }
 
-        let mut button_left = self.buttons_left();
+        // Each block goes in the middle of its button's space.
+        let mut left = self.buttons_left() + (BUTTON_WIDTH - BLOCK_SIZE) / 2.0;
+        let top = (self.canvas.height - BLOCK_SIZE) / 2.0;
         for (button, glow) in BUTTONS.into_iter().zip(motion.glow) {
-            let icon = match button {
-                Button::Previous => PREVIOUS_ICON,
-                Button::PlayPause if song.is_playing => PAUSE_ICON,
-                Button::PlayPause => PLAY_ICON,
-                Button::Next => NEXT_ICON,
-            };
-            self.draw_button(icon, button_left, glow)?;
-            button_left += BUTTON_WIDTH;
+            draw_button(&self.canvas, button.icon(song), left, top, glow)?;
+            left += BUTTON_WIDTH;
         }
         Ok(())
     }
@@ -265,23 +238,5 @@ impl Painter {
             canvas.draw_prepared(&song.title, left, 4.0, fade(TEXT, solid), scroll)?;
             canvas.draw_prepared(&song.artist, left, 21.0, fade(MUTED, solid), scroll)
         })
-    }
-
-    /// Draws one button. With a `glow` of 0 it's a plain icon, with 1 it's a
-    /// solid block with a dark icon, and in between it's partway there.
-    fn draw_button(&self, icon: &[Shape], left: f32, glow: f32) -> Result<()> {
-        // Puts something this wide in the middle of the button.
-        let middle = |size: f32| {
-            let x = left + (BUTTON_WIDTH - size) / 2.0;
-            (x, (self.canvas.height - size) / 2.0)
-        };
-        if glow > 0.0 {
-            let (x, y) = middle(BLOCK_SIZE);
-            self.canvas
-                .fill(area(x, y, BLOCK_SIZE, BLOCK_SIZE), fade(TEXT, glow))?;
-        }
-        let (x, y) = middle(ICON_SIZE);
-        self.canvas
-            .draw_icon(icon, x, y, mix(TEXT, BACKGROUND, glow))
     }
 }

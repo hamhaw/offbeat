@@ -29,9 +29,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, Result, w};
 
 use crate::app::report;
-use crate::media::{Action, NowPlaying, Progress};
-use crate::paint::{BUTTONS, Button, Change, Motion, Painter};
+use crate::buttons::{Button, FADE_SECONDS, fade_buttons};
+use crate::media::{NowPlaying, Progress};
+use crate::paint::{BUTTONS, Change, Motion, Painter};
 use crate::panel;
+use crate::panel_paint::PANEL_BUTTONS;
 use crate::worker::{News, Worker};
 
 // Our own message, sent when the worker has news about the song. Windows keeps
@@ -40,9 +42,12 @@ const SONG_CHANGED: u32 = WM_APP;
 const ICONS_MOVED: u32 = WM_APP + 1;
 // The bar sends itself this one, to do the next step of a slide.
 const NEXT_FRAME: u32 = WM_APP + 2;
+// The panel sends us these: a button of its was pressed, or it needs drawing.
+pub const PANEL_PRESSED: u32 = WM_APP + 3;
+pub const PANEL_CHANGED: u32 = WM_APP + 4;
 
 // Windows' message for "the mouse has left".
-const WM_MOUSELEAVE: u32 = 0x02A3;
+pub const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// What text that's too long is doing.
 #[derive(Clone, Copy, PartialEq)]
@@ -129,11 +134,9 @@ const WIDTH: i32 = 372;
 const HEIGHT: i32 = 40;
 const GAP: i32 = 8;
 
-/// How long a button takes to light up or go dark.
-const FADE_SECONDS: f32 = 0.12;
 // Our number for the fade's timer, and how often to ask for it to go off.
 const FADE_TIMER: usize = 1;
-const FADE_TIMER_MS: u32 = 10;
+pub const FADE_TIMER_MS: u32 = 10;
 
 /// How fast long text scrolls, in pixels per second.
 const SCROLL_SPEED: f32 = 40.0;
@@ -592,7 +595,7 @@ impl Bar {
         self.on_text = button.is_none();
 
         if self.on_text && !was_on_text {
-            self.ask_about_leaving()?;
+            ask_about_leaving(self.window)?;
             self.start_scroll(MOUSE_DELAY_MS)?;
         }
         self.hover(button)
@@ -603,17 +606,6 @@ impl Bar {
         self.hover(None)
     }
 
-    /// Asks Windows to tell us when the mouse leaves the bar.
-    fn ask_about_leaving(&self) -> Result<()> {
-        let mut request = TRACKMOUSEEVENT {
-            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-            dwFlags: TME_LEAVE,
-            hwndTrack: self.window,
-            ..Default::default()
-        };
-        unsafe { TrackMouseEvent(&mut request) }
-    }
-
     /// Remembers which button the mouse is on, and starts a fade if that changed.
     fn hover(&mut self, button: Option<Button>) -> Result<()> {
         if button == self.hovered {
@@ -621,12 +613,13 @@ impl Bar {
         }
         self.hovered = button;
         if button.is_some() {
-            self.ask_about_leaving()?;
+            ask_about_leaving(self.window)?;
         }
         self.last_frame = Instant::now();
         unsafe { SetTimer(Some(self.window), FADE_TIMER, FADE_TIMER_MS, None) };
         Ok(())
     }
+
     /// Draws the next step of the fade. The timer only runs during a fade, so
     /// the bar does nothing at all the rest of the time.
     fn fade(&mut self) -> Result<()> {
@@ -634,16 +627,7 @@ impl Bar {
         let step = self.last_frame.elapsed().as_secs_f32() / FADE_SECONDS;
         self.last_frame = Instant::now();
 
-        let mut finished = true;
-        for (glow, button) in self.glow.iter_mut().zip(BUTTONS) {
-            if self.hovered == Some(button) {
-                *glow = (*glow + step).min(1.0);
-                finished &= *glow == 1.0;
-            } else {
-                *glow = (*glow - step).max(0.0);
-                finished &= *glow == 0.0;
-            }
-        }
+        let finished = fade_buttons(&mut self.glow, &BUTTONS, self.hovered, step);
         if finished {
             unsafe { KillTimer(Some(self.window), FADE_TIMER)? };
         }
@@ -666,30 +650,31 @@ impl Bar {
         }
     }
 
-    /// Does what the button at this spot is for. Anywhere else opens the panel.
+    /// Presses the button at this spot. Anywhere else opens the panel.
     fn click(&mut self, x: i32) -> Result<()> {
-        let button = self.button_at(x);
-        // Remember which way we're going, for when the new song arrives.
-        match button {
-            Some(Button::Previous) => self.went_back = Some(Instant::now()),
-            Some(Button::Next) => self.went_back = None,
-            _ => {}
+        if let Some(button) = self.button_at(x) {
+            self.press(button);
+            return Ok(());
         }
-        match button {
-            Some(Button::Previous) => self.worker.ask(Action::Previous),
-            Some(Button::PlayPause) => self.worker.ask(Action::Toggle),
-            Some(Button::Next) => self.worker.ask(Action::Next),
-            None => {
-                // There's nothing to show while Spotify is closed.
-                if let Some(song) = &self.song {
-                    panel::toggle(self.window, self.taskbar, self.last_used, song)?;
-                    self.remember_focus(); // it has just changed
-                    self.start_scroll(NEW_SONG_DELAY_MS)?;
-                    self.paint()?;
-                }
-            }
+        // There's nothing to show while Spotify is closed.
+        if let Some(song) = &self.song {
+            panel::toggle(self.window, self.taskbar, self.last_used, song)?;
+            self.remember_focus(); // it has just changed
+            self.start_scroll(NEW_SONG_DELAY_MS)?;
+            self.paint()?;
         }
         Ok(())
+    }
+
+    /// Does what a button is for, whether it's on the bar or in the panel.
+    fn press(&mut self, button: Button) {
+        // Remember which way we're going, for when the new song arrives.
+        match button {
+            Button::Previous => self.went_back = Some(Instant::now()),
+            Button::Next => self.went_back = None,
+            _ => {}
+        }
+        self.worker.ask(button.action());
     }
 
     fn paint(&mut self) -> Result<()> {
@@ -747,8 +732,19 @@ fn with_bar(action: impl FnOnce(&mut Bar) -> Result<()>) {
     });
 }
 
+/// Asks Windows to tell `window` when the mouse leaves it.
+pub fn ask_about_leaving(window: HWND) -> Result<()> {
+    let mut request = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: window,
+        ..Default::default()
+    };
+    unsafe { TrackMouseEvent(&mut request) }
+}
+
 /// Windows packs the mouse's x and y into one number. x is the first 16 bits.
-fn mouse_x(lparam: LPARAM) -> i32 {
+pub fn mouse_x(lparam: LPARAM) -> i32 {
     lparam.0 as i16 as i32
 }
 
@@ -771,6 +767,20 @@ extern "system" fn handle_message(
             }
             NEXT_FRAME => {
                 with_bar(Bar::next_frame);
+                LRESULT(0)
+            }
+            PANEL_PRESSED => {
+                // `get` gives `None` if the number isn't one of ours.
+                if let Some(button) = PANEL_BUTTONS.get(wparam.0) {
+                    with_bar(|bar| {
+                        bar.press(*button);
+                        Ok(())
+                    });
+                }
+                LRESULT(0)
+            }
+            PANEL_CHANGED => {
+                with_bar(Bar::paint);
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {

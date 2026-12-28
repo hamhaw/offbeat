@@ -1,0 +1,122 @@
+// The buttons that control Spotify. The bar has three, and the panel all five.
+
+use windows::core::Result;
+
+use crate::canvas::{BACKGROUND, Canvas, Shape, TEXT, area, fade, mix};
+use crate::media::{Action, NowPlaying, Repeat};
+
+/// The solid block behind a button that's on, or under the mouse.
+pub const BLOCK_SIZE: f32 = 28.0;
+const ICON_SIZE: f32 = 12.0;
+
+/// How long a button takes to light up or go dark.
+pub const FADE_SECONDS: f32 = 0.12;
+
+#[derive(Clone, Copy, PartialEq)] // lets us copy and compare them
+pub enum Button {
+    Shuffle,
+    Previous,
+    PlayPause,
+    Next,
+    Repeat,
+}
+
+// Each icon is a list of shapes on a 12 by 12 grid, where 0, 0 is the top left.
+// Numbers ending in .5 put a line in the middle of a pixel, which looks sharpest.
+const SHUFFLE_ICON: &[Shape] = &[
+    &[[0.0, 2.5], [3.0, 2.5], [8.0, 9.5], [11.0, 9.5]],
+    &[[0.0, 9.5], [3.0, 9.5], [8.0, 2.5], [11.0, 2.5]],
+    &[[9.0, 0.5], [11.0, 2.5], [9.0, 4.5]],
+    &[[9.0, 7.5], [11.0, 9.5], [9.0, 11.5]],
+];
+const PREVIOUS_ICON: &[Shape] = &[
+    &[[1.5, 1.5], [1.5, 10.5]],
+    &[[10.5, 1.5], [4.0, 6.0], [10.5, 10.5], [10.5, 1.5]],
+];
+const PLAY_ICON: &[Shape] = &[&[[3.0, 1.0], [10.5, 6.0], [3.0, 11.0], [3.0, 1.0]]];
+const PAUSE_ICON: &[Shape] = &[&[[3.5, 1.5], [3.5, 10.5]], &[[8.5, 1.5], [8.5, 10.5]]];
+const NEXT_ICON: &[Shape] = &[
+    &[[1.5, 1.5], [8.0, 6.0], [1.5, 10.5], [1.5, 1.5]],
+    &[[10.5, 1.5], [10.5, 10.5]],
+];
+const REPEAT_ICON: &[Shape] = &[
+    &[[0.5, 6.0], [0.5, 2.5], [11.0, 2.5]],
+    &[[9.0, 0.5], [11.0, 2.5], [9.0, 4.5]],
+    &[[11.5, 6.0], [11.5, 9.5], [1.0, 9.5]],
+    &[[3.0, 7.5], [1.0, 9.5], [3.0, 11.5]],
+];
+// The same, with a small "1" in the middle.
+const REPEAT_ONE_ICON: &[Shape] = &[
+    &[[0.5, 6.0], [0.5, 2.5], [11.0, 2.5]],
+    &[[9.0, 0.5], [11.0, 2.5], [9.0, 4.5]],
+    &[[11.5, 6.0], [11.5, 9.5], [1.0, 9.5]],
+    &[[3.0, 7.5], [1.0, 9.5], [3.0, 11.5]],
+    &[[5.0, 4.5], [6.5, 4.5], [6.5, 8.0]],
+];
+
+impl Button {
+    /// What to ask Spotify for when this is pressed.
+    pub fn action(self) -> Action {
+        match self {
+            Button::Shuffle => Action::Shuffle,
+            Button::Previous => Action::Previous,
+            Button::PlayPause => Action::Toggle,
+            Button::Next => Action::Next,
+            Button::Repeat => Action::Repeat,
+        }
+    }
+
+    pub fn icon(self, song: &NowPlaying) -> &'static [Shape] {
+        match self {
+            Button::Shuffle => SHUFFLE_ICON,
+            Button::Previous => PREVIOUS_ICON,
+            Button::PlayPause if song.is_playing => PAUSE_ICON,
+            Button::PlayPause => PLAY_ICON,
+            Button::Next => NEXT_ICON,
+            Button::Repeat if song.repeat == Repeat::One => REPEAT_ONE_ICON,
+            Button::Repeat => REPEAT_ICON,
+        }
+    }
+
+    /// Whether it's switched on, and so stays lit up. Only two of them can be.
+    pub fn is_on(self, song: &NowPlaying) -> bool {
+        match self {
+            Button::Shuffle => song.shuffle,
+            Button::Repeat => song.repeat != Repeat::Off,
+            _ => false,
+        }
+    }
+}
+
+/// Moves each button's `glow` one step closer to where it should be: 1 under the
+/// mouse, and 0 everywhere else. Says whether they've all arrived.
+pub fn fade_buttons(
+    glow: &mut [f32],
+    buttons: &[Button],
+    hovered: Option<Button>,
+    step: f32,
+) -> bool {
+    let mut finished = true;
+    for (glow, button) in glow.iter_mut().zip(buttons) {
+        if hovered == Some(*button) {
+            *glow = (*glow + step).min(1.0);
+            finished &= *glow == 1.0;
+        } else {
+            *glow = (*glow - step).max(0.0);
+            finished &= *glow == 0.0;
+        }
+    }
+    finished
+}
+
+/// Draws one button, with the top left of its block at `left`, `top`. With a
+/// `glow` of 0 it's a plain icon, with 1 it's a solid block with a dark icon,
+/// and in between it's partway there.
+pub fn draw_button(canvas: &Canvas, icon: &[Shape], left: f32, top: f32, glow: f32) -> Result<()> {
+    if glow > 0.0 {
+        canvas.fill(area(left, top, BLOCK_SIZE, BLOCK_SIZE), fade(TEXT, glow))?;
+    }
+    // The icon goes in the middle of the block.
+    let edge = (BLOCK_SIZE - ICON_SIZE) / 2.0;
+    canvas.draw_icon(icon, left + edge, top + edge, mix(TEXT, BACKGROUND, glow))
+}

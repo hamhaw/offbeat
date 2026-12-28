@@ -17,21 +17,29 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetForegroundWindow,
-    GetWindowRect, IDC_ARROW, LoadCursorW, PostMessageW, RI_MOUSE_LEFT_BUTTON_DOWN,
+    GetWindowRect, IDC_ARROW, KillTimer, LoadCursorW, PostMessageW, RI_MOUSE_LEFT_BUTTON_DOWN,
     RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, RegisterClassW, SW_SHOWNOACTIVATE,
-    SetForegroundWindow, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_INPUT, WM_KEYDOWN,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
+    SetForegroundWindow, SetTimer, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_INPUT,
+    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{PCWSTR, Result, w};
 
 use crate::app::report;
+use crate::buttons::{Button, FADE_SECONDS, fade_buttons};
 use crate::media::NowPlaying;
 use crate::paint::Motion;
-use crate::panel_paint::PanelPainter;
+use crate::panel_paint::{PANEL_BUTTONS, PanelPainter};
+use crate::window::{
+    FADE_TIMER_MS, PANEL_CHANGED, PANEL_PRESSED, WM_MOUSELEAVE, ask_about_leaving, mouse_x,
+};
 
 // Messages the panel sends to itself.
 const NEXT_FRAME: u32 = WM_APP;
 const LOST_FOCUS: u32 = WM_APP + 1;
+
+// Our number for the timer that fades the buttons.
+const FADE_TIMER: usize = 1;
 
 // Sizes at 100% display scaling, like the bar's.
 const WIDTH: i32 = 232;
@@ -59,6 +67,9 @@ struct Panel {
     last_frame: Instant,
     // Whether there's a NEXT_FRAME message on its way to us.
     is_animating: bool,
+    // The button under the mouse, if there is one.
+    hovered: Option<Button>,
+    last_fade: Instant,
 }
 
 thread_local! {
@@ -187,6 +198,8 @@ impl Panel {
                 is_closing: false,
                 last_frame: Instant::now(),
                 is_animating: false,
+                hovered: None,
+                last_fade: Instant::now(),
             })
         }
     }
@@ -267,6 +280,48 @@ impl Panel {
             y: taskbar.top - scaled(GAP + HEIGHT) + below,
         };
         self.painter.show(position, eased)
+    }
+
+    /// Remembers which button the mouse is on, and starts a fade if that changed.
+    fn hover(&mut self, button: Option<Button>) -> Result<()> {
+        if button == self.hovered {
+            return Ok(());
+        }
+        self.hovered = button;
+        if button.is_some() {
+            ask_about_leaving(self.window)?;
+        }
+        self.last_fade = Instant::now();
+        unsafe { SetTimer(Some(self.window), FADE_TIMER, FADE_TIMER_MS, None) };
+        Ok(())
+    }
+
+    /// Does the next step of the fade, then asks the bar to draw us.
+    fn fade(&mut self) -> Result<()> {
+        let step = self.last_fade.elapsed().as_secs_f32() / FADE_SECONDS;
+        self.last_fade = Instant::now();
+        let glow = &mut self.painter.glow;
+        if fade_buttons(glow, &PANEL_BUTTONS, self.hovered, step) {
+            unsafe { KillTimer(Some(self.window), FADE_TIMER)? };
+        }
+        self.tell_bar(PANEL_CHANGED, 0)
+    }
+
+    /// Tells the bar if a button was pressed, as it's the one that can talk to
+    /// Spotify.
+    fn click(&self, x: i32, y: i32) -> Result<()> {
+        let pressed = self.painter.button_at(x, y);
+        let index = PANEL_BUTTONS
+            .iter()
+            .position(|button| Some(*button) == pressed);
+        match index {
+            Some(index) => self.tell_bar(PANEL_PRESSED, index),
+            None => Ok(()),
+        }
+    }
+
+    fn tell_bar(&self, message: u32, number: usize) -> Result<()> {
+        unsafe { PostMessageW(Some(self.bar), message, WPARAM(number), LPARAM(0)) }
     }
 
     /// Closes the panel if the mouse was pressed somewhere else.
@@ -362,6 +417,11 @@ fn with_panel(action: impl FnOnce(&mut Panel) -> Result<()>) {
     });
 }
 
+/// The mouse's y is the second 16 bits, after its x.
+fn mouse_y(lparam: LPARAM) -> i32 {
+    (lparam.0 >> 16) as i16 as i32
+}
+
 /// Windows calls this each time something happens to the panel.
 extern "system" fn handle_message(
     window: HWND,
@@ -391,6 +451,25 @@ extern "system" fn handle_message(
             }
             LOST_FOCUS => {
                 with_panel(Panel::lost_focus);
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                with_panel(|panel| {
+                    let button = panel.painter.button_at(mouse_x(lparam), mouse_y(lparam));
+                    panel.hover(button)
+                });
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                with_panel(|panel| panel.hover(None));
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                with_panel(Panel::fade);
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                with_panel(|panel| panel.click(mouse_x(lparam), mouse_y(lparam)));
                 LRESULT(0)
             }
             WM_INPUT => {

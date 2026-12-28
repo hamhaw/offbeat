@@ -35,8 +35,20 @@ pub struct NowPlaying {
     pub artist: String,
     pub album: String,
     pub is_playing: bool,
+    pub shuffle: bool,
+    pub repeat: Repeat,
     /// The cover, as the bytes of an image file. Empty if there isn't one.
     pub cover: Vec<u8>,
+}
+
+/// What Spotify does when it gets to the end.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Repeat {
+    Off,
+    /// Starts the playlist or album again.
+    All,
+    /// Plays the same song again.
+    One,
 }
 
 /// How far through the song we were, the last time Spotify told us.
@@ -74,6 +86,7 @@ impl Progress {
         }
     }
 }
+
 /// Everything we can ask Spotify to do.
 #[derive(Clone, Copy)]
 pub enum Action {
@@ -276,13 +289,22 @@ pub fn get_now_playing() -> Result<Option<NowPlaying>> {
     };
 
     let details = wait(session.TryGetMediaPropertiesAsync()?)?;
-    let playback = session.GetPlaybackInfo()?.PlaybackStatus()?;
+    let playback = session.GetPlaybackInfo()?;
+    // Spotify doesn't always say, for example during an ad. Treat that as off.
+    let shuffle = playback.IsShuffleActive().and_then(|answer| answer.Value());
+    let repeat = playback.AutoRepeatMode().and_then(|answer| answer.Value());
 
     Ok(Some(NowPlaying {
         title: details.Title()?.to_string_lossy(),
         artist: details.Artist()?.to_string_lossy(),
         album: details.AlbumTitle()?.to_string_lossy(),
-        is_playing: playback == PlaybackStatus::Playing,
+        is_playing: playback.PlaybackStatus()? == PlaybackStatus::Playing,
+        shuffle: shuffle.unwrap_or(false),
+        repeat: match repeat {
+            Ok(RepeatMode::List) => Repeat::All,
+            Ok(RepeatMode::Track) => Repeat::One,
+            _ => Repeat::Off,
+        },
         // A missing cover isn't worth stopping for, so use an empty one.
         cover: read_cover(&details).unwrap_or_default(),
     }))

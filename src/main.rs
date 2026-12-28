@@ -13,6 +13,7 @@
 //   panel.rs     the panel that opens above it
 //   paint.rs     draws the bar
 //   panel_paint.rs   draws the panel
+//   buttons.rs   the buttons on both
 //   canvas.rs    the drawing tools they share
 //   cover.rs     gets the album cover ready to draw
 //   media.rs     talks to Spotify
@@ -24,6 +25,7 @@
 
 // Tells Rust to include our other files.
 mod app;
+mod buttons;
 mod canvas;
 mod cover;
 mod media;
