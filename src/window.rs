@@ -30,15 +30,15 @@ use windows::core::{PCWSTR, Result, w};
 
 use crate::app::report;
 use crate::media::{Action, NowPlaying, Progress};
-use crate::paint::{BUTTONS, Button, Motion, Painter};
+use crate::paint::{BUTTONS, Button, Change, Motion, Painter};
 use crate::worker::{News, Worker};
 
 // Our own message, sent when the worker has news about the song. Windows keeps
 // the numbers from WM_APP upwards free for apps to use.
 const SONG_CHANGED: u32 = WM_APP;
 const ICONS_MOVED: u32 = WM_APP + 1;
-// The bar sends itself this one, to move the next bit of a slide.
-const SLIDE_ON: u32 = WM_APP + 2;
+// The bar sends itself this one, to do the next step of a slide.
+const NEXT_FRAME: u32 = WM_APP + 2;
 
 // Windows' message for "the mouse has left".
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -69,6 +69,20 @@ struct Slide {
     start: Instant,
 }
 
+/// One song making way for another.
+struct SongChange {
+    start: Instant,
+    backwards: bool,
+    old_scroll: f32,
+}
+
+impl SongChange {
+    /// How far along it is, from 0 to 1.
+    fn done(&self) -> f32 {
+        (self.start.elapsed().as_secs_f32() / CHANGE_SECONDS).min(1.0)
+    }
+}
+
 /// What the bar remembers while it's open.
 struct Bar {
     window: HWND,
@@ -79,6 +93,11 @@ struct Bar {
     // How far along the taskbar the bar is.
     x: i32,
     slide: Option<Slide>,
+    change: Option<SongChange>,
+    // When you last pressed the previous button.
+    went_back: Option<Instant>,
+    // Whether there's a NEXT_FRAME message on its way to us.
+    is_animating: bool,
     // Talks to Spotify for us, so that the bar never has to wait.
     worker: Worker,
     // The button under the mouse, if there is one.
@@ -131,6 +150,10 @@ const PROGRESS_TIMER_MS: u32 = 1000;
 
 /// How long the bar takes to slide to a new place.
 const SLIDE_SECONDS: f32 = 0.2;
+/// How long a song takes to make way for the next one.
+const CHANGE_SECONDS: f32 = 0.25;
+/// How soon after pressing previous a new song counts as the previous one.
+const BACK_SECONDS: f32 = 2.0;
 
 /// Puts the bar on the taskbar.
 pub fn open_bar() -> Result<()> {
@@ -192,6 +215,9 @@ fn attach(window: HWND, taskbar: HWND) -> Result<()> {
             progress: None,
             x: spot.x,
             slide: None,
+            change: None,
+            went_back: None,
+            is_animating: false,
             worker: Worker::start(notifier(window, SONG_CHANGED)),
             hovered: None,
             glow: [0.0; BUTTONS.len()],
@@ -336,6 +362,9 @@ impl Bar {
                 self.start_scroll(SCROLL_REST_MS)?;
             }
         }
+        if self.change.is_some() {
+            return self.animate();
+        }
         self.paint()
     }
 
@@ -345,6 +374,9 @@ impl Bar {
             Some((song.title.clone(), song.artist.clone()))
         };
         let is_new = text(&song) != text(&self.song);
+        if is_new {
+            self.start_change(song.is_some());
+        }
         self.song = song;
         // Without its cover, the bar is still useful, so carry on.
         report(self.load_song());
@@ -352,6 +384,76 @@ impl Bar {
             self.stop_scroll();
             self.start_scroll(NEW_SONG_DELAY_MS)?;
         }
+        Ok(())
+    }
+
+    /// Gets ready to slide from the current song to a new one.
+    fn start_change(&mut self, has_new_song: bool) {
+        // Spotify doesn't say which way it went, so go by the last button used.
+        let went_back = self.went_back.take();
+        let backwards = went_back.is_some_and(|when| when.elapsed().as_secs_f32() < BACK_SECONDS);
+
+        if self.song.is_none() || !has_new_song || is_fullscreen() {
+            self.change = None;
+            self.painter.forget_old_song();
+            return;
+        }
+        // If you skip again while the old song is still leaving, let it carry on.
+        // The newest song will be the one that comes in.
+        if self
+            .change
+            .as_ref()
+            .is_some_and(|change| change.done() < 0.5)
+        {
+            return;
+        }
+        self.change = Some(SongChange {
+            start: Instant::now(),
+            backwards,
+            old_scroll: self.scrolled(),
+        });
+        self.painter.keep_old_song();
+    }
+
+    fn change_step(&mut self) -> Result<()> {
+        if self
+            .change
+            .as_ref()
+            .is_some_and(|change| change.done() == 1.0)
+        {
+            self.change = None;
+            self.painter.forget_old_song();
+        }
+        self.paint()
+    }
+
+    /// Starts the steps below, unless they're already running.
+    fn animate(&mut self) -> Result<()> {
+        if self.is_animating {
+            return Ok(());
+        }
+        self.next_frame()
+    }
+
+    /// Does one step of whatever is sliding, once each time the screen refreshes.
+    fn next_frame(&mut self) -> Result<()> {
+        self.is_animating = false;
+        if self.slide.is_some() {
+            self.slide_step()?;
+        }
+        if self.change.is_some() {
+            self.change_step()?;
+        }
+        if self.slide.is_none() && self.change.is_none() {
+            return Ok(());
+        }
+        unsafe {
+            // Wait for the screen to show this step, which takes a few thousandths
+            // of a second, then ask for the next one.
+            DwmFlush()?;
+            PostMessageW(Some(self.window), NEXT_FRAME, WPARAM(0), LPARAM(0))?;
+        }
+        self.is_animating = true;
         Ok(())
     }
 
@@ -378,7 +480,6 @@ impl Bar {
         }
         // Windows can mention the same move several times. Only start again if
         // we're going somewhere new.
-        let is_sliding = self.slide.is_some();
         if self.slide.as_ref().is_none_or(|slide| slide.to != spot.x) {
             self.slide = Some(Slide {
                 from: self.x,
@@ -386,14 +487,11 @@ impl Bar {
                 start: Instant::now(),
             });
         }
-        if is_sliding {
-            return Ok(()); // the next step is already on its way
-        }
-        self.slide_step()
+        self.animate()
     }
 
-    /// Moves the bar a little further, once each time the screen refreshes. This
-    /// only moves the picture that Windows already has, so nothing is redrawn.
+    /// Moves the bar a little further. This only moves the picture that Windows
+    /// already has, so nothing is redrawn.
     fn slide_step(&mut self) -> Result<()> {
         let Some(slide) = &self.slide else {
             return Ok(());
@@ -410,14 +508,8 @@ impl Bar {
 
         if done == 1.0 {
             self.slide = None;
-            return Ok(());
         }
-        unsafe {
-            // Wait for the screen to show this step, which takes a few thousandths
-            // of a second, then ask for the next one.
-            DwmFlush()?;
-            PostMessageW(Some(self.window), SLIDE_ON, WPARAM(0), LPARAM(0))
-        }
+        Ok(())
     }
     /// Scrolls the title and artist round once, after a short wait. Does nothing
     /// if they both fit, or are already moving.
@@ -561,8 +653,15 @@ impl Bar {
     }
 
     /// Does what the button at this spot is for.
-    fn click(&self, x: i32) {
-        match self.button_at(x) {
+    fn click(&mut self, x: i32) {
+        let button = self.button_at(x);
+        // Remember which way we're going, for when the new song arrives.
+        match button {
+            Some(Button::Previous) => self.went_back = Some(Instant::now()),
+            Some(Button::Next) => self.went_back = None,
+            _ => {}
+        }
+        match button {
             Some(Button::Previous) => self.worker.ask(Action::Previous),
             Some(Button::PlayPause) => self.worker.ask(Action::Toggle),
             Some(Button::Next) => self.worker.ask(Action::Next),
@@ -576,6 +675,11 @@ impl Bar {
             glow: self.glow,
             scroll: self.scrolled(),
             progress: self.progress.map(|progress| progress.share(is_playing)),
+            change: self.change.as_ref().map(|change| Change {
+                done: change.done(),
+                backwards: change.backwards,
+                old_scroll: change.old_scroll,
+            }),
         };
         if self.painter.draw(self.song.as_ref(), &motion).is_err() {
             // Windows can take the canvas away, so make a new one and retry.
@@ -641,8 +745,8 @@ extern "system" fn handle_message(
                 with_bar(Bar::start_slide);
                 LRESULT(0)
             }
-            SLIDE_ON => {
-                with_bar(Bar::slide_step);
+            NEXT_FRAME => {
+                with_bar(Bar::next_frame);
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {

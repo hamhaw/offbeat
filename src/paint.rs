@@ -67,6 +67,9 @@ const ARTIST_SIZE: f32 = 10.0;
 /// The space between the end of scrolling text and its next copy.
 const SCROLL_GAP: f32 = 40.0;
 
+/// How far the cover and text move when the song changes.
+const CHANGE_DISTANCE: f32 = 24.0;
+
 /// How much room each button gets. All of it can be clicked.
 const BUTTON_WIDTH: f32 = 36.0;
 /// The solid block behind the button under the mouse. It's the same size as the
@@ -93,6 +96,18 @@ pub struct Motion {
     pub scroll: f32,
     /// How much of the song has played, from 0 to 1.
     pub progress: Option<f32>,
+    /// Set while one song is making way for another.
+    pub change: Option<Change>,
+}
+
+/// Partway between two songs.
+pub struct Change {
+    /// How far along we are, from 0 to 1.
+    pub done: f32,
+    /// Whether we're going to the previous song, not the next one.
+    pub backwards: bool,
+    /// How far the old song's text had scrolled.
+    pub old_scroll: f32,
 }
 
 /// The buttons in order, from left to right.
@@ -153,6 +168,13 @@ struct PreparedLine {
     distance: Option<f32>,
 }
 
+/// A song that's ready to draw.
+struct PreparedSong {
+    title: PreparedLine,
+    artist: PreparedLine,
+    cover: Option<ID2D1Bitmap>,
+}
+
 /// Everything needed to draw on one window.
 pub struct Painter {
     window: HWND,
@@ -165,10 +187,9 @@ pub struct Painter {
     fonts: IDWriteFontCollection1,
     // Gives the icons' lines rounded ends, so their corners join neatly.
     round_ends: ID2D1StrokeStyle,
-    // The current song, ready to draw.
-    title: Option<PreparedLine>,
-    artist: Option<PreparedLine>,
-    cover: Option<ID2D1Bitmap>,
+    current: Option<PreparedSong>,
+    // The song before, kept only while it slides away.
+    old: Option<PreparedSong>,
     // The bar's size at 100% scaling, and how much bigger it really is.
     width: f32,
     height: f32,
@@ -233,9 +254,8 @@ impl Painter {
                 writer,
                 fonts,
                 round_ends,
-                title: None,
-                artist: None,
-                cover: None,
+                current: None,
+                old: None,
                 width: area.right as f32 / scale,
                 height: area.bottom as f32 / scale,
                 scale,
@@ -246,18 +266,32 @@ impl Painter {
     /// Gets a new song's text and cover ready. This is the slow part, so it's
     /// done once per song instead of every time we draw.
     pub fn set_song(&mut self, song: Option<&NowPlaying>) -> Result<()> {
-        self.title = None;
-        self.artist = None;
-        self.cover = None;
+        self.current = None;
         if let Some(song) = song {
-            self.title = Some(self.prepare_line(&song.title, TITLE_SIZE)?);
-            self.artist = Some(self.prepare_line(&song.artist, ARTIST_SIZE)?);
+            self.current = Some(PreparedSong {
+                title: self.prepare_line(&song.title, TITLE_SIZE)?,
+                artist: self.prepare_line(&song.artist, ARTIST_SIZE)?,
+                cover: None,
+            });
+            // Comes last, so we still have the text if the cover doesn't work.
             if !song.cover.is_empty() {
                 let size = (COVER_SIZE * self.scale).round() as u32;
-                self.cover = Some(cover::load(&self.canvas, &song.cover, size)?);
+                let cover = cover::load(&self.canvas, &song.cover, size)?;
+                if let Some(current) = &mut self.current {
+                    current.cover = Some(cover);
+                }
             }
         }
         Ok(())
+    }
+
+    /// Keeps the current song to one side, so it can slide away.
+    pub fn keep_old_song(&mut self) {
+        self.old = self.current.take();
+    }
+
+    pub fn forget_old_song(&mut self) {
+        self.old = None;
     }
 
     fn prepare_line(&self, text: &str, size: f32) -> Result<PreparedLine> {
@@ -277,8 +311,8 @@ impl Painter {
 
     /// How far the text has to scroll, or `None` if it all fits.
     pub fn scroll_distance(&self) -> Option<f32> {
-        let title = self.title.as_ref()?.distance;
-        let artist = self.artist.as_ref()?.distance;
+        let song = self.current.as_ref()?;
+        let (title, artist) = (song.title.distance, song.artist.distance);
         // Keep going until the longer one is done. `None` counts as the shortest.
         if title > artist { title } else { artist }
     }
@@ -353,17 +387,27 @@ impl Painter {
     }
 
     fn draw_song(&self, song: &NowPlaying, motion: &Motion) -> Result<()> {
-        self.draw_cover()?;
         if let Some(progress) = motion.progress {
             self.draw_progress(progress)?;
         }
 
-        // The text goes between the cover and the buttons.
-        if let Some(title) = &self.title {
-            self.draw_prepared(title, 4.0, &TEXT, motion.scroll)?;
-        }
-        if let Some(artist) = &self.artist {
-            self.draw_prepared(artist, 21.0, &MUTED, motion.scroll)?;
+        match &motion.change {
+            None => self.draw_details(&self.current, 0.0, 1.0, motion.scroll)?,
+            Some(change) => {
+                // Next moves everything to the left, and previous to the right.
+                let way = if change.backwards { 1.0 } else { -1.0 };
+                if change.done < 0.5 {
+                    // First half: the old song speeds up and fades out.
+                    let part = change.done * 2.0;
+                    let offset = way * CHANGE_DISTANCE * part * part;
+                    self.draw_details(&self.old, offset, 1.0 - part, change.old_scroll)?;
+                } else {
+                    // Second half: the new one follows it in, and slows down.
+                    let left = 2.0 - change.done * 2.0;
+                    let offset = -way * CHANGE_DISTANCE * left * left;
+                    self.draw_details(&self.current, offset, 1.0 - left, motion.scroll)?;
+                }
+            }
         }
 
         let right = self.buttons_left();
@@ -381,16 +425,52 @@ impl Painter {
         Ok(())
     }
 
+    /// Draws a song's cover, title and artist. `offset` moves them sideways, and
+    /// `solid` fades them, from 0 (invisible) to 1.
+    fn draw_details(
+        &self,
+        song: &Option<PreparedSong>,
+        offset: f32,
+        solid: f32,
+        scroll: f32,
+    ) -> Result<()> {
+        let Some(song) = song else {
+            return Ok(());
+        };
+        // Stay between the bar's left edge and the buttons.
+        let area = D2D_RECT_F {
+            left: COVER_GAP,
+            top: 0.0,
+            right: self.buttons_left(),
+            bottom: self.height,
+        };
+        let title_color = D2D1_COLOR_F { a: solid, ..TEXT };
+        let artist_color = D2D1_COLOR_F { a: solid, ..MUTED };
+        unsafe {
+            self.canvas
+                .PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+        let drawn = self
+            .draw_cover(&song.cover, offset, solid)
+            .and_then(|_| self.draw_prepared(&song.title, offset, 4.0, &title_color, scroll))
+            .and_then(|_| self.draw_prepared(&song.artist, offset, 21.0, &artist_color, scroll));
+        // Always undo the limit, even if part of the drawing failed.
+        unsafe { self.canvas.PopAxisAlignedClip() };
+        drawn
+    }
+
     /// Draws a line of the song's text, partway through scrolling if it's too
     /// long. A second copy follows the first, so it runs smoothly back round.
     fn draw_prepared(
         &self,
         line: &PreparedLine,
+        offset: f32,
         top: f32,
         color: &D2D1_COLOR_F,
         scroll: f32,
     ) -> Result<()> {
         let distance = line.distance.unwrap_or_default();
+        let start = TEXT_LEFT + offset;
         unsafe {
             let brush = self.canvas.CreateSolidColorBrush(color, None)?;
             let draw = |text: &IDWriteTextLayout1, x: f32| {
@@ -401,22 +481,22 @@ impl Painter {
 
             if scroll == 0.0 || scroll >= distance {
                 // It fits, hasn't started, or has already gone all the way round.
-                draw(&line.short, TEXT_LEFT);
+                draw(&line.short, start);
                 return Ok(());
             }
 
             // Only draw inside this area, so the text slides out of sight at the
             // cover and the buttons instead of running over them.
             let area = D2D_RECT_F {
-                left: TEXT_LEFT,
+                left: start,
                 top: 0.0,
                 right: self.buttons_left() - PADDING,
                 bottom: self.height,
             };
             self.canvas
                 .PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
-            draw(&line.full, TEXT_LEFT - scroll);
-            draw(&line.full, TEXT_LEFT - scroll + distance);
+            draw(&line.full, start - scroll);
+            draw(&line.full, start - scroll + distance);
             self.canvas.PopAxisAlignedClip();
         }
         Ok(())
@@ -445,20 +525,22 @@ impl Painter {
     }
 
     /// Draws the album cover, or a plain square if there isn't one.
-    fn draw_cover(&self) -> Result<()> {
+    fn draw_cover(&self, cover: &Option<ID2D1Bitmap>, offset: f32, solid: f32) -> Result<()> {
+        let left = COVER_GAP + offset;
         let square = D2D_RECT_F {
-            left: COVER_GAP,
+            left,
             top: COVER_GAP,
-            right: COVER_GAP + COVER_SIZE,
+            right: left + COVER_SIZE,
             bottom: COVER_GAP + COVER_SIZE,
         };
         unsafe {
-            if let Some(cover) = &self.cover {
+            if let Some(cover) = cover {
                 let smooth = D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
                 self.canvas
-                    .DrawBitmap(cover, Some(&square), 1.0, smooth, None);
+                    .DrawBitmap(cover, Some(&square), solid, smooth, None);
             } else {
-                let brush = self.canvas.CreateSolidColorBrush(&PANEL, None)?;
+                let color = D2D1_COLOR_F { a: solid, ..PANEL };
+                let brush = self.canvas.CreateSolidColorBrush(&color, None)?;
                 self.canvas.FillRectangle(&square, &brush);
             }
         }
