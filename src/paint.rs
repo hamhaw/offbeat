@@ -9,10 +9,11 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory,
-    ID2D1StrokeStyle,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget,
+    ID2D1Factory, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -30,6 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, ULW_ALPHA, UpdateLa
 use windows::core::{Interface, Result, w};
 use windows_numerics::Vector2;
 
+use crate::cover;
 use crate::media::NowPlaying;
 
 // The font file is stored inside the .exe, so it doesn't need installing.
@@ -38,6 +40,8 @@ static FONT: &[u8] = include_bytes!("../assets/GeistMono-Medium.ttf");
 const BACKGROUND: D2D1_COLOR_F = color(0x121316);
 const TEXT: D2D1_COLOR_F = color(0xf2f1ee);
 const MUTED: D2D1_COLOR_F = color(0xa3a29f);
+// Shown in place of a missing cover.
+const PANEL: D2D1_COLOR_F = color(0x1d1e22);
 
 const PADDING: f32 = 12.0;
 /// Extra space after each letter, as a share of the text size.
@@ -46,6 +50,10 @@ const LETTER_SPACING: f32 = 0.08;
 // The small brackets in the bar's corners.
 const CORNER_LENGTH: f32 = 6.0;
 const CORNER_GAP: f32 = 2.0;
+
+// The album cover fits just inside the brackets.
+const COVER_GAP: f32 = 6.0;
+const COVER_SIZE: f32 = 28.0;
 
 const BUTTON_WIDTH: f32 = 36.0;
 const ICON_SIZE: f32 = 12.0;
@@ -60,7 +68,7 @@ pub enum Button {
 }
 
 /// The buttons in order, from left to right.
-const BUTTONS: [Button; 3] = [Button::Previous, Button::PlayPause, Button::Next];
+pub const BUTTONS: [Button; 3] = [Button::Previous, Button::PlayPause, Button::Next];
 
 // Each icon is a list of straight lines on a 12 by 12 grid, where 0, 0 is the
 // top left. One line is: from x, from y, to x, to y.
@@ -83,6 +91,7 @@ const NEXT_ICON: &[Line] = &[
     [1.5, 10.5, 1.5, 1.5],
     [10.5, 1.5, 10.5, 10.5],
 ];
+
 /// Turns a web colour like 0xf2f1ee into what Direct2D wants: red, green and
 /// blue as numbers from 0 to 1.
 const fn color(hex: u32) -> D2D1_COLOR_F {
@@ -91,6 +100,17 @@ const fn color(hex: u32) -> D2D1_COLOR_F {
         g: ((hex >> 8) & 0xff) as f32 / 255.0,
         b: (hex & 0xff) as f32 / 255.0,
         a: 1.0,
+    }
+}
+
+/// Mixes two colours. An `amount` of 0 gives the first, and 1 gives the second.
+fn mix(first: &D2D1_COLOR_F, second: &D2D1_COLOR_F, amount: f32) -> D2D1_COLOR_F {
+    let blend = |a: f32, b: f32| a + (b - a) * amount;
+    D2D1_COLOR_F {
+        r: blend(first.r, second.r),
+        g: blend(first.g, second.g),
+        b: blend(first.b, second.b),
+        a: blend(first.a, second.a),
     }
 }
 
@@ -106,6 +126,7 @@ pub struct Painter {
     fonts: IDWriteFontCollection1,
     // Gives the icons' lines rounded ends, so their corners join neatly.
     round_ends: ID2D1StrokeStyle,
+    cover: Option<ID2D1Bitmap>,
     // The bar's size at 100% scaling, and how much bigger it really is.
     width: f32,
     height: f32,
@@ -170,11 +191,23 @@ impl Painter {
                 writer,
                 fonts,
                 round_ends,
+                cover: None,
                 width: area.right as f32 / scale,
                 height: area.bottom as f32 / scale,
                 scale,
             })
         }
+    }
+
+    /// Prepares a new album cover, so it's ready each time we draw. `file` is
+    /// the image file's bytes, or empty if there's no cover.
+    pub fn set_cover(&mut self, file: &[u8]) -> Result<()> {
+        self.cover = None;
+        if !file.is_empty() {
+            let size = (COVER_SIZE * self.scale).round() as u32;
+            self.cover = Some(cover::load(&self.canvas, file, size)?);
+        }
+        Ok(())
     }
 
     /// How far from the left the buttons start.
@@ -194,15 +227,17 @@ impl Painter {
     }
 
     /// Draws the whole bar. `song` is `None` when Spotify isn't open, and
-    /// `hovered` is the button under the mouse.
-    pub fn draw(&self, song: Option<&NowPlaying>, hovered: Option<Button>) -> Result<()> {
+    /// `glow` is how lit up each button is, from 0 to 1.
+    pub fn draw(&self, song: Option<&NowPlaying>, glow: &[f32; 3]) -> Result<()> {
         unsafe {
             self.canvas.BindDC(self.memory, &self.area)?;
             self.canvas.BeginDraw();
             self.canvas.Clear(Some(&BACKGROUND));
             let drawn = self.draw_corners().and_then(|_| match song {
-                Some(song) => self.draw_song(song, hovered),
-                None => self.draw_line("Spotify is closed", 12.0, 12.0, self.width, &MUTED),
+                Some(song) => self.draw_song(song, glow),
+                None => {
+                    self.draw_line("Spotify is closed", 12.0, PADDING, 12.0, self.width, &MUTED)
+                }
             });
             // Always finish the drawing, even if part of it failed.
             self.canvas.EndDraw(None, None)?;
@@ -245,42 +280,69 @@ impl Painter {
         Ok(())
     }
 
-    fn draw_song(&self, song: &NowPlaying, hovered: Option<Button>) -> Result<()> {
-        // The text has to stop where the buttons start.
-        let space = self.buttons_left();
-        self.draw_line(&song.title, 12.0, 4.0, space, &TEXT)?;
-        self.draw_line(&song.artist, 10.0, 21.0, space, &MUTED)?;
+    fn draw_song(&self, song: &NowPlaying, glow: &[f32; 3]) -> Result<()> {
+        self.draw_cover()?;
 
-        let mut left = space;
-        for button in BUTTONS {
+        // The text goes between the cover and the buttons.
+        let left = COVER_GAP + COVER_SIZE + 10.0;
+        let right = self.buttons_left();
+        self.draw_line(&song.title, 12.0, left, 4.0, right, &TEXT)?;
+        self.draw_line(&song.artist, 10.0, left, 21.0, right, &MUTED)?;
+
+        let mut button_left = right;
+        for (button, glow) in BUTTONS.into_iter().zip(glow) {
             let icon = match button {
                 Button::Previous => PREVIOUS_ICON,
                 Button::PlayPause if song.is_playing => PAUSE_ICON,
                 Button::PlayPause => PLAY_ICON,
                 Button::Next => NEXT_ICON,
             };
-            self.draw_button(icon, left, hovered == Some(button))?;
-            left += BUTTON_WIDTH;
+            self.draw_button(icon, button_left, *glow)?;
+            button_left += BUTTON_WIDTH;
         }
         Ok(())
     }
 
-    /// Draws one button: a plain icon, or a solid block when hovered.
-    fn draw_button(&self, icon: &[Line], left: f32, is_hovered: bool) -> Result<()> {
+    /// Draws the album cover, or a plain square if there isn't one.
+    fn draw_cover(&self) -> Result<()> {
+        let square = D2D_RECT_F {
+            left: COVER_GAP,
+            top: COVER_GAP,
+            right: COVER_GAP + COVER_SIZE,
+            bottom: COVER_GAP + COVER_SIZE,
+        };
         unsafe {
-            if is_hovered {
+            if let Some(cover) = &self.cover {
+                let smooth = D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+                self.canvas
+                    .DrawBitmap(cover, Some(&square), 1.0, smooth, None);
+            } else {
+                let brush = self.canvas.CreateSolidColorBrush(&PANEL, None)?;
+                self.canvas.FillRectangle(&square, &brush);
+            }
+        }
+        Ok(())
+    }
+
+    /// Draws one button. With a `glow` of 0 it's a plain icon, with 1 it's a
+    /// solid block with a dark icon, and in between it's partway there.
+    fn draw_button(&self, icon: &[Line], left: f32, glow: f32) -> Result<()> {
+        unsafe {
+            if glow > 0.0 {
                 let block = D2D_RECT_F {
                     left,
                     top: 0.0,
                     right: left + BUTTON_WIDTH,
                     bottom: self.height,
                 };
-                let brush = self.canvas.CreateSolidColorBrush(&TEXT, None)?;
+                // `a` is how solid the colour is, so the block fades in.
+                let color = D2D1_COLOR_F { a: glow, ..TEXT };
+                let brush = self.canvas.CreateSolidColorBrush(&color, None)?;
                 self.canvas.FillRectangle(&block, &brush);
             }
 
-            let color = if is_hovered { &BACKGROUND } else { &TEXT };
-            let brush = self.canvas.CreateSolidColorBrush(color, None)?;
+            let color = mix(&TEXT, &BACKGROUND, glow);
+            let brush = self.canvas.CreateSolidColorBrush(&color, None)?;
             // Put the icon in the middle of the button.
             let x = left + (BUTTON_WIDTH - ICON_SIZE) / 2.0;
             let y = (self.height - ICON_SIZE) / 2.0;
@@ -330,13 +392,15 @@ impl Painter {
         }
     }
 
-    /// Draws one line of capitals, ending in "..." if it doesn't fit in space.
+    /// Draws one line of capitals between `left` and `right`, ending in "..."
+    /// if it doesn't fit.
     fn draw_line(
         &self,
         text: &str,
         size: f32,
+        left: f32,
         top: f32,
-        space: f32,
+        right: f32,
         color: &D2D1_COLOR_F,
     ) -> Result<()> {
         // Windows wants text as a list of 16-bit numbers.
@@ -361,7 +425,7 @@ impl Painter {
 
             let layout: IDWriteTextLayout1 = self
                 .writer
-                .CreateTextLayout(&letters, &format, space - PADDING * 2.0, size * 1.5)?
+                .CreateTextLayout(&letters, &format, right - left - PADDING, size * 1.5)?
                 .cast()?;
             let everything = DWRITE_TEXT_RANGE {
                 startPosition: 0,
@@ -370,7 +434,7 @@ impl Painter {
             layout.SetCharacterSpacing(0.0, size * LETTER_SPACING, 0.0, everything)?;
 
             let brush = self.canvas.CreateSolidColorBrush(color, None)?;
-            let position = Vector2 { x: PADDING, y: top };
+            let position = Vector2 { x: left, y: top };
             self.canvas
                 .DrawTextLayout(position, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }

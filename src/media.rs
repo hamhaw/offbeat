@@ -6,8 +6,10 @@
 // `pub` means other files can use it. Anything without it is private to this file.
 
 use std::sync::mpsc;
+use std::time::Duration;
 
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{AsyncOperationCompletedHandler, IAsyncOperation, TypedEventHandler};
+use windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties as SongDetails;
 pub use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as SessionManager,
@@ -17,18 +19,26 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
 };
 use windows::Media::MediaPlaybackAutoRepeatMode as RepeatMode;
-use windows::core::Result;
+use windows::Storage::Streams::DataReader;
+use windows::Win32::Foundation::ERROR_TIMEOUT;
+use windows::core::{Error, Result, RuntimeType};
+
+/// The longest we'll wait for an answer from Windows or Spotify.
+const TIME_LIMIT: Duration = Duration::from_secs(2);
 
 /// The details we care about for one song.
-#[derive(PartialEq)] // lets us compare two songs with ==
+#[derive(Clone, PartialEq)] // lets us copy songs, and compare them with ==
 pub struct NowPlaying {
     pub title: String,
     pub artist: String,
     pub album: String,
     pub is_playing: bool,
+    /// The cover, as the bytes of an image file. Empty if there isn't one.
+    pub cover: Vec<u8>,
 }
 
 /// Everything we can ask Spotify to do.
+#[derive(Clone, Copy)]
 pub enum Action {
     Play,
     Pause,
@@ -118,7 +128,7 @@ pub fn on_apps_change<F>(notify: F) -> Result<SessionManager>
 where
     F: Fn() + Send + Sync + 'static,
 {
-    let manager = SessionManager::RequestAsync()?.join()?;
+    let manager = wait(SessionManager::RequestAsync()?)?;
     manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
         notify();
         Ok(())
@@ -166,13 +176,36 @@ pub fn send(action: Action) -> Result<()> {
     };
 
     // Windows passes our request to Spotify and tells us if it was accepted.
-    let accepted = request.join()?;
+    let accepted = wait(request)?;
     if accepted {
         println!("{message}");
     } else {
         println!("Spotify didn't accept that.");
     }
     Ok(())
+}
+
+/// Waits for Windows to answer a request, but gives up after `TIME_LIMIT`.
+///
+/// Some answers never come. For example, Spotify can move to another song while
+/// we're still reading the last one's cover.
+///
+/// `T` stands for whatever kind of answer the request gives.
+fn wait<T: RuntimeType + 'static>(request: IAsyncOperation<T>) -> Result<T> {
+    // The same letterbox idea as in `watch`: Windows posts a note when it's done.
+    let (sender, receiver) = mpsc::channel();
+    request.SetCompleted(&AsyncOperationCompletedHandler::new(move |_, _| {
+        let _ = sender.send(());
+        Ok(())
+    }))?;
+
+    if receiver.recv_timeout(TIME_LIMIT).is_err() {
+        return Err(Error::new(
+            ERROR_TIMEOUT.to_hresult(),
+            "Spotify took too long to answer",
+        ));
+    }
+    request.GetResults()
 }
 
 /// Reads the current song from Spotify, or `None` if Spotify wasn't found.
@@ -182,7 +215,7 @@ pub fn get_now_playing() -> Result<Option<NowPlaying>> {
         return Ok(None);
     };
 
-    let details = session.TryGetMediaPropertiesAsync()?.join()?;
+    let details = wait(session.TryGetMediaPropertiesAsync()?)?;
     let playback = session.GetPlaybackInfo()?.PlaybackStatus()?;
 
     Ok(Some(NowPlaying {
@@ -190,7 +223,21 @@ pub fn get_now_playing() -> Result<Option<NowPlaying>> {
         artist: details.Artist()?.to_string_lossy(),
         album: details.AlbumTitle()?.to_string_lossy(),
         is_playing: playback == PlaybackStatus::Playing,
+        // A missing cover isn't worth stopping for, so use an empty one.
+        cover: read_cover(&details).unwrap_or_default(),
     }))
+}
+
+/// Reads the album cover. `u8` is one byte, so `Vec<u8>` is a list of bytes.
+fn read_cover(details: &SongDetails) -> Result<Vec<u8>> {
+    let file = wait(details.Thumbnail()?.OpenReadAsync()?)?;
+    let size = file.Size()? as u32;
+    let reader = DataReader::CreateDataReader(&file)?;
+    wait(reader.LoadAsync(size)?)?;
+
+    let mut bytes = vec![0; size as usize];
+    reader.ReadBytes(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Looks through the apps playing media and returns Spotify's session.
@@ -199,9 +246,8 @@ pub fn get_now_playing() -> Result<Option<NowPlaying>> {
 /// - `Ok(None)`: nothing went wrong, but Spotify wasn't in the list
 /// - `Err(error)`: Windows reported a problem
 pub fn find_spotify() -> Result<Option<Session>> {
-    // `join` waits for Windows to answer.
     // `?` means: if this failed, stop here and return the error.
-    let manager = SessionManager::RequestAsync()?.join()?;
+    let manager = wait(SessionManager::RequestAsync()?)?;
 
     for session in manager.GetSessions()? {
         // Windows stores text differently from Rust. `to_string_lossy` converts it,
@@ -215,4 +261,29 @@ pub fn find_spotify() -> Result<Option<Session>> {
 
     // We checked every app and none of them was Spotify.
     Ok(None)
+}
+
+// Only built when you run `cargo test`, so it isn't part of the app.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// The bar once froze because it waited forever for an answer.
+    #[test]
+    fn gives_up_on_an_answer_that_never_comes() {
+        let start = Instant::now();
+        let stuck = IAsyncOperation::<bool>::spawn(|| {
+            std::thread::sleep(TIME_LIMIT * 5);
+            Ok(true)
+        });
+        assert!(wait(stuck).is_err());
+        assert!(start.elapsed() < TIME_LIMIT * 2);
+    }
+
+    #[test]
+    fn returns_an_answer_that_does_come() {
+        let quick = IAsyncOperation::<bool>::spawn(|| Ok(true));
+        assert_eq!(wait(quick), Ok(true));
+    }
 }

@@ -11,7 +11,9 @@
 //   app.rs       keeps the app running: the icon by the clock and its menu
 //   window.rs    the bar on the taskbar
 //   paint.rs     draws the bar
+//   cover.rs     gets the album cover ready to draw
 //   media.rs     talks to Spotify
+//   worker.rs    waits for Spotify, so the bar doesn't have to
 //   startup.rs   the "Start with Windows" setting
 
 // Makes this a desktop app, so Windows doesn't open a terminal window for it.
@@ -19,10 +21,12 @@
 
 // Tells Rust to include our other files.
 mod app;
+mod cover;
 mod media;
 mod paint;
 mod startup;
 mod window;
+mod worker;
 
 use media::{Action, send, show_now_playing, watch};
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};

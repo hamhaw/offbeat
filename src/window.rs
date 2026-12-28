@@ -6,6 +6,7 @@
 // part, so we have to be careful here", not that it's dangerous.
 
 use std::cell::RefCell;
+use std::time::Instant;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -13,25 +14,22 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GWL_STYLE,
-    GetForegroundWindow, GetWindowRect, HWND_TOP, IDC_ARROW, LoadCursorW, MA_NOACTIVATE,
+    GetForegroundWindow, GetWindowRect, HWND_TOP, IDC_ARROW, KillTimer, LoadCursorW, MA_NOACTIVATE,
     PostMessageW, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetForegroundWindow,
-    SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSW, WS_CHILD,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    SetParent, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result, w};
 
 use crate::app::{MENU_WANTED, report};
-use crate::media::{
-    Action, NowPlaying, Session, SessionManager, find_spotify, get_now_playing, on_apps_change,
-    on_song_change, send,
-};
-use crate::paint::{Button, Painter};
+use crate::media::{Action, NowPlaying};
+use crate::paint::{BUTTONS, Button, Painter};
+use crate::worker::Worker;
 
-// Our own messages, sent when Spotify changes. Windows keeps the numbers from
-// WM_APP upwards free for apps to use.
+// Our own message, sent when the worker has news about the song. Windows keeps
+// the numbers from WM_APP upwards free for apps to use.
 const SONG_CHANGED: u32 = WM_APP;
-const APPS_CHANGED: u32 = WM_APP + 1;
 
 // Windows' message for "the mouse has left".
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -44,13 +42,15 @@ struct Bar {
     app: HWND,
     painter: Painter,
     song: Option<NowPlaying>,
-    session: Option<Session>,
+    // Talks to Spotify for us, so that the bar never has to wait.
+    worker: Worker,
     // The button under the mouse, if there is one.
     hovered: Option<Button>,
+    // How lit up each button is, from 0 (plain) to 1 (solid block).
+    glow: [f32; BUTTONS.len()],
+    last_frame: Instant,
     // The window you were using before the mouse reached the bar.
     last_used: HWND,
-    // Never read, but Windows stops telling us about apps if we let go of it.
-    _apps: SessionManager,
 }
 
 thread_local! {
@@ -60,9 +60,15 @@ thread_local! {
 }
 
 // Sizes at 100% display scaling. They're scaled up for sharper screens.
-const WIDTH: i32 = 340;
+const WIDTH: i32 = 372;
 const HEIGHT: i32 = 40;
 const GAP: i32 = 8;
+
+/// How long a button takes to light up or go dark.
+const FADE_SECONDS: f32 = 0.12;
+// Our number for the fade's timer, and how often to ask for it to go off.
+const FADE_TIMER: usize = 1;
+const FADE_TIMER_MS: u32 = 10;
 
 /// Puts the bar on the taskbar. `app` is the hidden window from app.rs.
 pub fn open_bar(app: HWND) -> Result<()> {
@@ -121,12 +127,12 @@ fn attach(window: HWND, taskbar: HWND, app: HWND) -> Result<()> {
             app,
             painter: Painter::new(window)?,
             song: None,
-            session: None,
+            worker: Worker::start(notifier(window, SONG_CHANGED)),
             hovered: None,
+            glow: [0.0; BUTTONS.len()],
+            last_frame: Instant::now(),
             last_used: HWND::default(),
-            _apps: on_apps_change(notifier(window, APPS_CHANGED))?,
         };
-        bar.connect()?;
         bar.paint()?;
         BAR.set(Some(bar));
         let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
@@ -141,6 +147,7 @@ pub fn close_bar() {
         let _ = unsafe { DestroyWindow(bar.window) };
     }
 }
+
 /// Puts the bar just left of the clock and the small icons beside it.
 fn place(window: HWND, taskbar: HWND) -> Result<()> {
     unsafe {
@@ -168,28 +175,22 @@ fn place(window: HWND, taskbar: HWND) -> Result<()> {
 }
 
 impl Bar {
-    /// Looks for Spotify, and starts listening to it if it has just opened.
-    fn connect(&mut self) -> Result<()> {
-        let found = find_spotify()?;
-        if found.is_some() != self.session.is_some() {
-            if let Some(session) = &found {
-                on_song_change(session, notifier(self.window, SONG_CHANGED))?;
-            }
-            self.session = found;
-        }
-        self.refresh()
-    }
-
-    /// Reads the current song, and redraws the bar if it's different.
+    /// Collects the worker's news, and redraws the bar if there is any.
     fn refresh(&mut self) -> Result<()> {
-        let song = get_now_playing()?;
-        if song != self.song {
+        if let Some(song) = self.worker.latest() {
             self.song = song;
+            // Without its cover, the bar is still useful, so carry on.
+            report(self.load_cover());
             // The icons by the clock may have moved since last time.
             place(self.window, self.taskbar)?;
             self.paint()?;
         }
         Ok(())
+    }
+    /// Gives the painter the current song's cover.
+    fn load_cover(&mut self) -> Result<()> {
+        let image = self.song.as_ref().map(|song| song.cover.as_slice());
+        self.painter.set_cover(image.unwrap_or_default())
     }
 
     /// Finds the button at this spot. There are none while Spotify is closed.
@@ -198,7 +199,7 @@ impl Bar {
         self.painter.button_at(x)
     }
 
-    /// Remembers which button the mouse is on, and redraws if that changed.
+    /// Remembers which button the mouse is on, and starts a fade if that changed.
     fn hover(&mut self, button: Option<Button>) -> Result<()> {
         if button == self.hovered {
             return Ok(());
@@ -213,6 +214,31 @@ impl Bar {
                 ..Default::default()
             };
             unsafe { TrackMouseEvent(&mut request)? };
+        }
+        self.last_frame = Instant::now();
+        unsafe { SetTimer(Some(self.window), FADE_TIMER, FADE_TIMER_MS, None) };
+        Ok(())
+    }
+
+    /// Draws the next step of the fade. The timer only runs during a fade, so
+    /// the bar does nothing at all the rest of the time.
+    fn fade(&mut self) -> Result<()> {
+        // Go by the time that has passed, so a slow moment doesn't slow the fade.
+        let step = self.last_frame.elapsed().as_secs_f32() / FADE_SECONDS;
+        self.last_frame = Instant::now();
+
+        let mut finished = true;
+        for (glow, button) in self.glow.iter_mut().zip(BUTTONS) {
+            if self.hovered == Some(button) {
+                *glow = (*glow + step).min(1.0);
+                finished &= *glow == 1.0;
+            } else {
+                *glow = (*glow - step).max(0.0);
+                finished &= *glow == 0.0;
+            }
+        }
+        if finished {
+            unsafe { KillTimer(Some(self.window), FADE_TIMER)? };
         }
         self.paint()
     }
@@ -234,28 +260,29 @@ impl Bar {
     }
 
     /// Does what the button at this spot is for.
-    fn click(&mut self, x: i32) -> Result<()> {
+    fn click(&self, x: i32) {
         match self.button_at(x) {
-            Some(Button::Previous) => send(Action::Previous),
-            Some(Button::PlayPause) => send(Action::Toggle),
-            Some(Button::Next) => send(Action::Next),
-            None => Ok(()),
+            Some(Button::Previous) => self.worker.ask(Action::Previous),
+            Some(Button::PlayPause) => self.worker.ask(Action::Toggle),
+            Some(Button::Next) => self.worker.ask(Action::Next),
+            None => {}
         }
     }
 
     fn paint(&mut self) -> Result<()> {
-        if self.painter.draw(self.song.as_ref(), self.hovered).is_err() {
+        if self.painter.draw(self.song.as_ref(), &self.glow).is_err() {
             // Windows can take the canvas away, so make a new one and retry.
             self.painter = Painter::new(self.window)?;
-            self.painter.draw(self.song.as_ref(), self.hovered)?;
+            report(self.load_cover());
+            self.painter.draw(self.song.as_ref(), &self.glow)?;
         }
         Ok(())
     }
 }
 
-/// Makes a function that sends `message` to the bar. Spotify's news arrives on
-/// a different thread, and this passes it safely to the one that draws.
-fn notifier(window: HWND, message: u32) -> impl Fn() + Clone + Send + Sync + 'static {
+/// Makes a function that sends `message` to the bar. The worker runs it on its own
+/// thread, and Windows passes the message safely to the one that draws.
+fn notifier(window: HWND, message: u32) -> impl Fn() + Send + 'static {
     let address = window.0 as isize;
     move || unsafe {
         let window = HWND(address as *mut _);
@@ -290,10 +317,6 @@ extern "system" fn handle_message(
                 with_bar(Bar::refresh);
                 LRESULT(0)
             }
-            APPS_CHANGED => {
-                with_bar(Bar::connect);
-                LRESULT(0)
-            }
             WM_MOUSEMOVE => {
                 with_bar(|bar| {
                     bar.remember_focus();
@@ -305,6 +328,10 @@ extern "system" fn handle_message(
                 with_bar(|bar| bar.hover(None));
                 LRESULT(0)
             }
+            WM_TIMER => {
+                with_bar(Bar::fade);
+                LRESULT(0)
+            }
             WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
                 with_bar(|bar| {
                     bar.return_focus();
@@ -313,7 +340,10 @@ extern "system" fn handle_message(
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                with_bar(|bar| bar.click(mouse_x(lparam)));
+                with_bar(|bar| {
+                    bar.click(mouse_x(lparam));
+                    Ok(())
+                });
                 LRESULT(0)
             }
             // Don't make the bar or the taskbar the active window when clicked.
