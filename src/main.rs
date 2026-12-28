@@ -2,12 +2,16 @@
 //
 //   cargo run              shows the current song
 //   cargo run -- pause     pauses it
+//   cargo run -- watch     stays open and prints each new song
 //
-// The other commands are play, toggle, next, previous and repeat.
+// The other commands are play, toggle, next, previous, repeat and shuffle.
 //
 // Windows keeps a list of "media sessions": one for each app that is playing
 // something (Spotify, a browser, and so on). We find Spotify's and use it.
 
+use std::sync::mpsc;
+
+use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
     // These Windows names are very long, so we give them shorter ones.
     GlobalSystemMediaTransportControlsSession as Session,
@@ -42,13 +46,14 @@ fn main() {
 
     let result = match command.as_str() {
         "" => show_now_playing(),
+        "watch" => watch(),
         "play" => send(Action::Play),
         "pause" => send(Action::Pause),
         "toggle" => send(Action::Toggle),
         "next" => send(Action::Next),
         "previous" => send(Action::Previous),
         "repeat" => send(Action::Repeat),
-        "shuffle" =>send(Action::Shuffle),
+        "shuffle" => send(Action::Shuffle),
         // `_` matches anything not listed above.
         _ => {
             println!("I don't know the command: {command}");
@@ -65,16 +70,56 @@ fn main() {
 /// Prints the current song.
 fn show_now_playing() -> Result<()> {
     match get_now_playing()? {
-        Some(song) => {
-            let status = if song.is_playing { "Playing" } else { "Paused" };
-            println!(
-                "{status}: {} by {} from {}",
-                song.title, song.artist, song.album
-            );
-        }
+        Some(song) => println!("{}", describe(&song)),
         None => println!("Spotify isn't open, or hasn't played anything yet."),
     }
     Ok(())
+}
+
+/// Turns a song into one line of text.
+fn describe(song: &NowPlaying) -> String {
+    let status = if song.is_playing { "Playing" } else { "Paused" };
+    format!(
+        "{status}: {} by {} from {}",
+        song.title, song.artist, song.album
+    )
+}
+
+/// Stays open and prints each new song. Press Ctrl+C to stop it.
+fn watch() -> Result<()> {
+    let Some(session) = find_spotify()? else {
+        println!("Spotify isn't open, or hasn't played anything yet.");
+        return Ok(());
+    };
+
+    // A channel works like a letterbox: `sender` posts a note into it, and
+    // `receiver` waits for one to arrive.
+    let (sender, receiver) = mpsc::channel();
+
+    // Ask Windows to post a note whenever the song changes.
+    let song_sender = sender.clone();
+    session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+        // Sending only fails if we've stopped listening, so ignore that.
+        let _ = song_sender.send(());
+        Ok(())
+    }))?;
+
+    let mut last_line = String::new();
+    loop {
+        if let Some(song) = get_now_playing()? {
+            let line = describe(&song);
+            // Windows can tell us about the same song twice, so skip repeats.
+            if line != last_line {
+                println!("{line}");
+                last_line = line;
+            }
+        }
+
+        // Sleep here, using no CPU, until the next note arrives.
+        if receiver.recv().is_err() {
+            return Ok(());
+        }
+    }
 }
 
 /// Sends one action to Spotify and prints what happened.
@@ -106,8 +151,12 @@ fn send(action: Action) -> Result<()> {
         }
         Action::Shuffle => {
             let is_on = session.GetPlaybackInfo()?.IsShuffleActive()?.Value()?;
-            let turn_on = !is_on ;
-            let message = if turn_on {"Shuffle is on"} else {"Shuffle is off"};
+            let turn_on = !is_on;
+            let message = if turn_on {
+                "Shuffle is on"
+            } else {
+                "Shuffle is off"
+            };
             (session.TryChangeShuffleActiveAsync(turn_on)?, message)
         }
     };
