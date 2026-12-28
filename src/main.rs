@@ -1,7 +1,9 @@
 // A small remote control for the Spotify app.
 //
-//   cargo run            shows the current song
-//   cargo run -- pause   pauses it
+//   cargo run              shows the current song
+//   cargo run -- pause     pauses it
+//
+// The other commands are play, toggle, next and previous.
 //
 // Windows keeps a list of "media sessions": one for each app that is playing
 // something (Spotify, a browser, and so on). We find Spotify's and use it.
@@ -22,15 +24,26 @@ struct NowPlaying {
     is_playing: bool,
 }
 
+/// Everything we can ask Spotify to do.
+enum Action {
+    Play,
+    Pause,
+    Toggle,
+    Next,
+    Previous,
+}
+
 fn main() {
     // The word typed after `cargo run --`, or empty text if there wasn't one.
     let command = std::env::args().nth(1).unwrap_or_default();
 
     let result = match command.as_str() {
         "" => show_now_playing(),
-        "pause" => pause(),
-        "play" => play(),
-        "next" => next(),
+        "play" => send(Action::Play),
+        "pause" => send(Action::Pause),
+        "toggle" => send(Action::Toggle),
+        "next" => send(Action::Next),
+        "previous" => send(Action::Previous),
         // `_` matches anything not listed above.
         _ => {
             println!("I don't know the command: {command}");
@@ -59,54 +72,35 @@ fn show_now_playing() -> Result<()> {
     Ok(())
 }
 
-/// Pauses Spotify.
-fn pause() -> Result<()> {
-    match find_spotify()? {
-        Some(session) => {
-            // Windows passes our request to Spotify and tells us if it was accepted.
-            let accepted = session.TryPauseAsync()?.join()?;
-            if accepted {
-                println!("Paused.");
-            } else {
-                println!("Spotify didn't accept that.");
-            }
-        }
-        None => println!("Spotify isn't open, or hasn't played anything yet."),
+/// Sends one action to Spotify and prints what happened.
+fn send(action: Action) -> Result<()> {
+    let Some(session) = find_spotify()? else {
+        println!("Spotify isn't open, or hasn't played anything yet.");
+        return Ok(());
+    };
+
+    // The only parts that differ: which Windows call to make, and what to print.
+    let (request, message) = match action {
+        Action::Play => (session.TryPlayAsync()?, "Playing."),
+        Action::Pause => (session.TryPauseAsync()?, "Paused."),
+        Action::Toggle => (
+            session.TryTogglePlayPauseAsync()?,
+            "Switched between play and pause.",
+        ),
+        Action::Next => (session.TrySkipNextAsync()?, "Skipping to next song."),
+        Action::Previous => (session.TrySkipPreviousAsync()?, "Going back."),
+    };
+
+    // Windows passes our request to Spotify and tells us if it was accepted.
+    let accepted = request.join()?;
+    if accepted {
+        println!("{message}");
+    } else {
+        println!("Spotify didn't accept that.");
     }
     Ok(())
 }
-/// Plays Spotify.
-fn play() -> Result<()> {
-    match find_spotify()? {
-        Some(session) => {
-            // Windows passes our request to Spotify and tells us if it was accepted.
-            let accepted = session.TryPlayAsync()?.join()?;
-            if accepted {
-                println!("Playing.");
-            } else {
-                println!("Spotify didn't accept that.");
-            }
-        }
-        None => println!("Spotify isn't open, or hasn't played anything yet."),
-    }
-    Ok(())
-}
-/// Skips to the next song on Spotify.
-fn next() -> Result<()> {
-    match find_spotify()? {
-        Some(session) => {
-            // Windows passes our request to Spotify and tells us if it was accepted.
-            let accepted = session.TrySkipNextAsync()?.join()?;
-            if accepted {
-                println!("Skipping to next song.");
-            } else {
-                println!("Spotify didn't accept that.");
-            }
-        }
-        None => println!("Spotify isn't open, or hasn't played anything yet."),
-    }
-    Ok(())
-}
+
 /// Reads the current song from Spotify, or `None` if Spotify wasn't found.
 fn get_now_playing() -> Result<Option<NowPlaying>> {
     // If Spotify wasn't found, there is no song to read, so stop here.
