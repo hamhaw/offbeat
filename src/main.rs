@@ -77,6 +77,8 @@ fn main() {
         "previous" => send(Action::Previous),
         "repeat" => send(Action::Repeat),
         "shuffle" => send(Action::Shuffle),
+        // The installer runs this one just before it removes the app.
+        "tidy-up" => startup::tidy_up(),
         // `_` matches anything not listed above.
         _ => {
             println!("I don't know the command: {command}");

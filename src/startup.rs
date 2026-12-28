@@ -8,6 +8,8 @@
 // Task Manager can also switch these apps off. It leaves them on the list, and
 // keeps its on/off switches in a second list.
 
+use std::path::Path;
+
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
     RegSetKeyValueW,
@@ -60,6 +62,23 @@ fn is_switched_off() -> bool {
 }
 /// Adds this program to the list, and undoes Task Manager's switch if it's off.
 pub fn turn_on() -> Result<()> {
+    if is_switched_off() {
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, SWITCHES, NAME).ok()? };
+    }
+    list_this_program()
+}
+
+/// If the list opens a copy of Offbeat that's gone, makes it open this one. That
+/// happens when you choose another folder while updating.
+pub fn follow_move() -> Result<()> {
+    let listed = listed_program();
+    if listed.is_empty() || Path::new(listed.trim_matches('"')).exists() {
+        return Ok(());
+    }
+    list_this_program()
+}
+
+fn list_this_program() -> Result<()> {
     let program = std::env::current_exe()?;
     // The quotes are needed in case a folder name has a space in it.
     let entry = HSTRING::from(format!("\"{}\"", program.display()));
@@ -67,9 +86,6 @@ pub fn turn_on() -> Result<()> {
     // extra at the end that marks where the text stops.
     let size = (entry.len() + 1) * 2;
     unsafe {
-        if is_switched_off() {
-            RegDeleteKeyValueW(HKEY_CURRENT_USER, SWITCHES, NAME).ok()?;
-        }
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
             LIST,
@@ -85,4 +101,59 @@ pub fn turn_on() -> Result<()> {
 /// Takes us off the list.
 pub fn turn_off() -> Result<()> {
     unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, LIST, NAME).ok() }
+}
+
+/// Takes us off the list when we're being uninstalled. If the list opens a copy
+/// of Offbeat in another folder, that one isn't being removed, so leave it.
+pub fn tidy_up() -> Result<()> {
+    let program = std::env::current_exe()?;
+    if is_same_program(&listed_program(), &program.to_string_lossy()) {
+        turn_off()?;
+    }
+    Ok(())
+}
+
+/// The program that the list opens, or empty text if we're not on it.
+fn listed_program() -> String {
+    let mut text = [0u16; 1024];
+    let mut size = size_of_val(&text) as u32;
+    unsafe {
+        let found = RegGetValueW(
+            HKEY_CURRENT_USER,
+            LIST,
+            NAME,
+            RRF_RT_REG_SZ,
+            None,
+            Some(text.as_mut_ptr().cast()),
+            Some(&mut size),
+        );
+        if found.is_err() {
+            return String::new();
+        }
+    }
+    // Windows marks the end of the text with a 0.
+    let end = text.iter().position(|letter| *letter == 0).unwrap_or(0);
+    String::from_utf16_lossy(&text[..end])
+}
+
+/// Compares an entry on the list with a program. The entry has quotes around
+/// it, and Windows treats big and small letters in file names as the same.
+fn is_same_program(entry: &str, program: &str) -> bool {
+    entry.trim_matches('"').to_lowercase() == program.to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_matches_the_same_program() {
+        let program = r"C:\Apps\Offbeat\offbeat.exe";
+        assert!(is_same_program(
+            "\"C:\\apps\\Offbeat\\offbeat.exe\"",
+            program
+        ));
+        assert!(!is_same_program("\"C:\\Other\\offbeat.exe\"", program));
+        assert!(!is_same_program("", program));
+    }
 }

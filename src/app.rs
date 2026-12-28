@@ -15,11 +15,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, PM_QS_INPUT, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TrackPopupMenu,
-    TranslateMessage, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    GetForegroundWindow, GetMessageW, KillTimer, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, PM_QS_INPUT, PM_REMOVE, PeekMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN,
+    TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_QUIT,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -34,6 +34,11 @@ const MENU_WANTED: u32 = WM_APP + 2;
 
 /// How many pieces of mouse and keyboard news to handle in one go.
 const MOST_INPUT: u32 = 100;
+
+/// Our number for the timer that tries to open the bar again, and how long it
+/// waits each time.
+const BAR_TIMER: usize = 1;
+const BAR_TIMER_MS: u32 = 250;
 
 const CLASS: PCWSTR = w!("OffbeatApp");
 static ICON: &[u8] = include_bytes!("../assets/tray.png");
@@ -79,6 +84,7 @@ pub fn run() -> Result<()> {
             None,
         )?;
         show(window);
+        report(startup::follow_move());
 
         // Sleep until Windows has a message for us, such as a click, then pass
         // it to `handle_message`. This ends when you choose Quit.
@@ -121,11 +127,16 @@ pub fn report(result: Result<()>) {
     }
 }
 
-/// Puts the icon and the bar on the taskbar. If the taskbar isn't ready yet,
-/// this fails, and we try again when Windows says that it is.
+/// Puts the icon and the bar on the taskbar. If the taskbar isn't ready yet, the
+/// icon has to wait until Windows says that it is.
 fn show(window: HWND) {
     report(add_icon(window));
-    report(open_bar());
+    if let Err(error) = open_bar() {
+        report(Err(error));
+        // Windows lets nothing join the taskbar while the Start menu is open, and
+        // that's often where we're opened from. So keep trying until it works.
+        unsafe { SetTimer(Some(window), BAR_TIMER, BAR_TIMER_MS, None) };
+    }
 }
 
 /// Describes our icon to Windows.
@@ -233,6 +244,12 @@ extern "system" fn handle_message(
                 let mouse_event = lparam.0 as u32;
                 if mouse_event == WM_LBUTTONUP || mouse_event == WM_RBUTTONUP {
                     report(open_menu(window));
+                }
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                if open_bar().is_ok() {
+                    let _ = KillTimer(Some(window), BAR_TIMER);
                 }
                 LRESULT(0)
             }

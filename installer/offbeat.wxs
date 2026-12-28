@@ -1,0 +1,134 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Describes the installer. WiX reads this and makes offbeat.msi from it.
+  To build it, run installer\build.ps1.
+
+  $(var.Version) and $(var.Program) are filled in by that script.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
+     xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
+
+  <!-- Id="*" gives every build its own number. UpgradeCode is the opposite: it
+       must never change, as it's how Windows knows that a new version is still
+       the same app. -->
+  <Product Id="*"
+           Name="Offbeat"
+           Version="$(var.Version)"
+           Manufacturer="Offbeat"
+           Language="1033"
+           UpgradeCode="7E0B6C52-3D0F-4B7B-9C1E-5A2F64D8B913">
+
+    <!-- perUser means it's only for your account, so it needs no admin rights. -->
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perUser"
+             Description="A small remote for Spotify on the Windows 11 taskbar" />
+
+    <!-- Put everything inside the .msi, so there's only one file to share. -->
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- A new version takes the place of the old one. The Schedule makes Windows
+         put the old one back if something goes wrong. -->
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="You already have a newer version of Offbeat." />
+
+    <!-- How it looks in Settings > Apps. There's nothing to repair, so only
+         offer Uninstall. -->
+    <Icon Id="offbeat.ico" SourceFile="assets\offbeat.ico" />
+    <Property Id="ARPPRODUCTICON" Value="offbeat.ico" />
+    <Property Id="ARPNOREPAIR" Value="1" />
+
+    <!-- The pages you click through are listed in pages.wxs. These are our own
+         pictures and words for them. -->
+    <UIRef Id="OffbeatPages" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.Conditions)" />
+    <WixVariable Id="WixUIDialogBmp" Value="assets\installer-side.bmp" />
+    <WixVariable Id="WixUIBannerBmp" Value="assets\installer-top.bmp" />
+
+    <!-- The last page says where Offbeat is, and can open it. -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Open Offbeat" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+
+    <!-- Start with the folder you chose last time, if there is one, so that
+         updates go to the same place. -->
+    <Property Id="INSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="LastFolder"
+                      Root="HKCU"
+                      Key="Software\Offbeat"
+                      Name="InstallFolder"
+                      Type="raw" />
+    </Property>
+
+    <!-- Where things go: the folder you choose, and the Start menu. The usual
+         folder is %LOCALAPPDATA%\Programs\Offbeat. -->
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="ProgramsFolder" Name="Programs">
+          <Directory Id="INSTALLFOLDER" Name="Offbeat">
+            <Component Id="App" Guid="B1D5F0A7-6A43-4E0C-8E5D-0C7F1B92E4A6">
+              <File Id="OffbeatExe" Name="offbeat.exe" Source="$(var.Program)" />
+              <Shortcut Id="StartMenu"
+                        Directory="ProgramMenuFolder"
+                        Name="Offbeat"
+                        Description="A small remote for Spotify"
+                        Target="[#OffbeatExe]"
+                        WorkingDirectory="INSTALLFOLDER" />
+              <!-- Take our own folder away again when uninstalling. -->
+              <RemoveFolder Id="RemoveOffbeat" Directory="INSTALLFOLDER" On="uninstall" />
+              <RemoveFolder Id="RemovePrograms" Directory="ProgramsFolder" On="uninstall" />
+              <!-- Windows uses this to check that we're installed. -->
+              <RegistryValue Root="HKCU"
+                             Key="Software\Offbeat"
+                             Name="Installed"
+                             Type="integer"
+                             Value="1"
+                             KeyPath="yes" />
+              <RegistryValue Root="HKCU"
+                             Key="Software\Offbeat"
+                             Name="InstallFolder"
+                             Type="string"
+                             Value="[INSTALLFOLDER]" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+    </Directory>
+
+    <Feature Id="Main" Title="Offbeat">
+      <ComponentRef Id="App" />
+    </Feature>
+
+    <!-- Windows can't replace a program that's open, so ask Offbeat to quit. -->
+    <util:CloseApplication Id="CloseOffbeat"
+                           Target="offbeat.exe"
+                           CloseMessage="yes"
+                           Timeout="5"
+                           RebootPrompt="no" />
+
+    <!-- Uninstalling also turns off "Start with Windows". -->
+    <CustomAction Id="TidyUp"
+                  FileKey="OffbeatExe"
+                  ExeCommand="tidy-up"
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="ignore" />
+
+    <!-- Opens Offbeat, if you left the box on the last page ticked. -->
+    <CustomAction Id="OpenOffbeat"
+                  FileKey="OffbeatExe"
+                  ExeCommand=""
+                  Return="asyncNoWait" />
+
+    <InstallExecuteSequence>
+      <!-- This has to come before Windows checks which files are in use. -->
+      <Custom Action="WixCloseApplications" Before="InstallValidate" />
+      <!-- UPGRADINGPRODUCTCODE is set when a new version is taking over. Then
+           "Start with Windows" should stay as it is. -->
+      <Custom Action="TidyUp" Before="RemoveFiles">
+        REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE
+      </Custom>
+    </InstallExecuteSequence>
+  </Product>
+</Wix>

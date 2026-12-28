@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Our own words, in place of some that come with WiX's pages. -->
+<WixLocalization Culture="en-us" xmlns="http://schemas.microsoft.com/wix/2006/localization">
+  <!-- The words in [brackets] are set in pages.wxs. They're different when you
+       already have Offbeat. -->
+  <String Id="WelcomeDlgDescription" Overridable="yes">[WelcomeText]</String>
+  <String Id="VerifyReadyDlgInstallTitle" Overridable="yes">{\WixUI_Font_Title}Ready to [ReadyWord] [ProductName]</String>
+  <String Id="VerifyReadyDlgInstallText" Overridable="yes">Click [ReadyButton] to begin. Click Back to look at the earlier pages again, or Cancel to leave everything as it is.</String>
+  <String Id="VerifyReadyDlgInstall" Overridable="yes">&amp;[ReadyButton]</String>
+
+  <String Id="InvalidDirDlgText" Overridable="yes">Offbeat can't go there. Choose a folder of your own on this PC, not one that needs admin rights, like Program Files.</String>
+</WixLocalization>

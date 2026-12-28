@@ -1,0 +1,100 @@
+# Offbeat
+
+A small remote for Spotify that lives on the Windows 11 taskbar.
+
+<img src="docs/offbeat.png" width="452" alt="Offbeat's bar on the taskbar, with its panel open above it. The panel shows playlists in folders on the left, and the song that's playing on the right.">
+
+- See what's playing, and pause or skip without leaving what you're doing
+- Click the song for the cover, shuffle, repeat and a progress line you can drag
+- Pick a playlist, filter them by typing, and sort them into folders
+- It's small and light, and stays out of the way of fullscreen games
+
+## Install
+
+You need 64-bit Windows 11 and the [Spotify app](https://www.spotify.com/download/windows/).
+
+1. Download the `.msi` file from the [latest release](../../releases/latest).
+2. Double-click it and follow the steps. You can choose where Offbeat goes, but pick a folder of your own, as `Program Files` needs admin rights.
+3. Leave **Open Offbeat** ticked on the last page. It appears on the taskbar, to the left of the icons by the clock.
+
+**Windows may say it protected your PC.** It does that for apps that haven't paid for a certificate, and this one hasn't. If you downloaded it from this page, click **More info**, then **Run anyway**.
+
+To update, download the new `.msi` and click through it. It replaces the version you have, in the same place, and your playlist folders, settings and sign-in stay as they are.
+
+## Set up playlists
+
+The bar and its buttons work straight away. For playlists, you connect your own Spotify account. It takes a few minutes, once, and **needs Spotify Premium**.
+
+Spotify only lets small apps like this one have five users, so everyone makes their own free "app" on Spotify's site. It's only a form, and there's nothing to program.
+
+Click the song on your taskbar, then the list button at the top of the panel, then **Set up**. Offbeat takes you through these steps:
+
+<img src="docs/setup.png" width="652" alt="The three setup steps in Offbeat: create an app, add your ID, and sign in.">
+
+1. **Create an app**
+   - Click **Copy address**, then **Spotify dev dashboard**. Log in there and click **Create app**.
+   - Type any name and description.
+   - Paste the address under **Redirect URI**, and click **Add** if there's a button for it. It should be `http://127.0.0.1:47821/callback`.
+   - If it asks which APIs you'll use, tick **Web API**.
+   - Accept the terms and click **Save**. Then click **Next** in Offbeat.
+2. **Add your ID**
+   - Copy the **Client ID** from your new app's page, then click **Paste ID** in Offbeat.
+   - Don't copy the client secret. Offbeat doesn't need it, and you shouldn't give it to anyone.
+3. **Sign in**
+   - Click **Sign in** and agree on Spotify's page. Your playlists then appear in Offbeat.
+
+## Using it
+
+| To do this | Do that |
+|---|---|
+| Open or close the panel | Click the song on the taskbar |
+| Jump to another part of the song | Drag the progress line in the panel |
+| Play a playlist | Double-click it, or click the play button on its row |
+| Find a playlist | Click the filter box and type |
+| Make a folder | Click **+** above your playlists |
+| Copy your folders from Spotify | Click **+**, then **Copy Spotify folders** |
+| Change the order | Drag a playlist or folder |
+| Move a playlist to a folder | Drag it there, or right-click it |
+| Rename or delete a folder | Right-click it |
+| Start with Windows, disconnect or quit | Click Offbeat's icon by the clock |
+
+Folders are kept on your PC and don't change anything in Spotify.
+
+## If something's wrong
+
+- **It says nothing is playing:** open the Spotify app on this PC and play a song. Offbeat can't see music that's playing in a browser.
+- **I can't find the icon by the clock:** click the small arrow there, as Windows hides new icons.
+- **Spotify doesn't accept the address:** use **Copy address** instead of typing it. It has to match exactly.
+- **A playlist won't start:** check that you have Premium. If Spotify is closed, Offbeat opens it first, which takes a moment.
+
+## Your privacy
+
+- Offbeat only talks to Spotify. There are no ads, no tracking, and nothing is sent to me.
+- You type your password on Spotify's page, so Offbeat never sees it.
+- Your sign-in is kept in Windows Credential Manager, and your folders in `%APPDATA%\Offbeat`.
+
+## Uninstall
+
+First choose **Disconnect Spotify** from the icon by the clock, if you want Offbeat to forget your sign-in. Then go to **Settings > Apps > Installed apps**, find Offbeat and click **Uninstall**. Your folders are kept in case you come back. To remove those too, delete `%APPDATA%\Offbeat`.
+
+## Build it yourself
+
+Offbeat is written in [Rust](https://rustup.rs). You also need Microsoft's C++ build tools with the Windows SDK, which Rust's installer offers to get for you.
+
+```powershell
+cargo run --release
+```
+
+[`src/main.rs`](src/main.rs) says what each file is for. To make the installer, get [WiX 3.14](https://github.com/wixtoolset/wix3/releases) and run:
+
+```powershell
+.\installer\build.ps1 -Wix C:\path\to\wix
+```
+
+## Licence
+
+Offbeat is free to use, change and share, under the [MIT licence](LICENSE).
+
+---
+
+Offbeat isn't made by Spotify or connected to it. Spotify is a trademark of Spotify AB. The font is [Geist Mono](https://github.com/vercel/geist-font), under [its own licence](assets/GeistMono-LICENSE.txt).
