@@ -3,7 +3,7 @@
 //   cargo run              shows the current song
 //   cargo run -- pause     pauses it
 //
-// The other commands are play, toggle, next and previous.
+// The other commands are play, toggle, next, previous and repeat.
 //
 // Windows keeps a list of "media sessions": one for each app that is playing
 // something (Spotify, a browser, and so on). We find Spotify's and use it.
@@ -14,6 +14,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager as SessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
 };
+use windows::Media::MediaPlaybackAutoRepeatMode as RepeatMode;
 use windows::core::Result;
 
 /// The details we care about for one song.
@@ -31,6 +32,7 @@ enum Action {
     Toggle,
     Next,
     Previous,
+    Repeat,
 }
 
 fn main() {
@@ -44,6 +46,7 @@ fn main() {
         "toggle" => send(Action::Toggle),
         "next" => send(Action::Next),
         "previous" => send(Action::Previous),
+        "repeat" => send(Action::Repeat),
         // `_` matches anything not listed above.
         _ => {
             println!("I don't know the command: {command}");
@@ -89,6 +92,16 @@ fn send(action: Action) -> Result<()> {
         ),
         Action::Next => (session.TrySkipNextAsync()?, "Skipping to next song."),
         Action::Previous => (session.TrySkipPreviousAsync()?, "Going back."),
+        Action::Repeat => {
+            // Repeat has three modes, so read the current one and pick the next.
+            let current = session.GetPlaybackInfo()?.AutoRepeatMode()?.Value()?;
+            let (new_mode, message) = match current {
+                RepeatMode::None => (RepeatMode::List, "Repeating the whole playlist."),
+                RepeatMode::List => (RepeatMode::Track, "Repeating this song."),
+                _ => (RepeatMode::None, "Repeat is off."),
+            };
+            (session.TryChangeAutoRepeatModeAsync(new_mode)?, message)
+        }
     };
 
     // Windows passes our request to Spotify and tells us if it was accepted.
