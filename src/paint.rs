@@ -9,15 +9,15 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_CAP_STYLE_ROUND,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_STROKE_STYLE_PROPERTIES,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget,
     ID2D1Factory, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
     IDWriteFactory5, IDWriteFontCollection1, IDWriteTextLayout1,
 };
@@ -54,6 +54,12 @@ const CORNER_GAP: f32 = 2.0;
 // The album cover fits just inside the brackets.
 const COVER_GAP: f32 = 6.0;
 const COVER_SIZE: f32 = 28.0;
+
+// Where the text starts, and the size of the song's title.
+const TEXT_LEFT: f32 = COVER_GAP + COVER_SIZE + 10.0;
+const TITLE_SIZE: f32 = 12.0;
+/// The space between the end of a scrolling title and its next copy.
+const SCROLL_GAP: f32 = 40.0;
 
 const BUTTON_WIDTH: f32 = 36.0;
 const ICON_SIZE: f32 = 12.0;
@@ -227,14 +233,15 @@ impl Painter {
     }
 
     /// Draws the whole bar. `song` is `None` when Spotify isn't open, and
-    /// `glow` is how lit up each button is, from 0 to 1.
-    pub fn draw(&self, song: Option<&NowPlaying>, glow: &[f32; 3]) -> Result<()> {
+    /// `glow` is how lit up each button is, from 0 to 1. `scroll` is how far the
+    /// title has moved to the left, or 0 when it's still.
+    pub fn draw(&self, song: Option<&NowPlaying>, glow: &[f32; 3], scroll: f32) -> Result<()> {
         unsafe {
             self.canvas.BindDC(self.memory, &self.area)?;
             self.canvas.BeginDraw();
             self.canvas.Clear(Some(&BACKGROUND));
             let drawn = self.draw_corners().and_then(|_| match song {
-                Some(song) => self.draw_song(song, glow),
+                Some(song) => self.draw_song(song, glow, scroll),
                 None => {
                     self.draw_line("Spotify is closed", 12.0, PADDING, 12.0, self.width, &MUTED)
                 }
@@ -280,14 +287,17 @@ impl Painter {
         Ok(())
     }
 
-    fn draw_song(&self, song: &NowPlaying, glow: &[f32; 3]) -> Result<()> {
+    fn draw_song(&self, song: &NowPlaying, glow: &[f32; 3], scroll: f32) -> Result<()> {
         self.draw_cover()?;
 
         // The text goes between the cover and the buttons.
-        let left = COVER_GAP + COVER_SIZE + 10.0;
         let right = self.buttons_left();
-        self.draw_line(&song.title, 12.0, left, 4.0, right, &TEXT)?;
-        self.draw_line(&song.artist, 10.0, left, 21.0, right, &MUTED)?;
+        if scroll > 0.0 {
+            self.draw_scrolling_title(&song.title, scroll)?;
+        } else {
+            self.draw_line(&song.title, TITLE_SIZE, TEXT_LEFT, 4.0, right, &TEXT)?;
+        }
+        self.draw_line(&song.artist, 10.0, TEXT_LEFT, 21.0, right, &MUTED)?;
 
         let mut button_left = right;
         for (button, glow) in BUTTONS.into_iter().zip(glow) {
@@ -299,6 +309,47 @@ impl Painter {
             };
             self.draw_button(icon, button_left, *glow)?;
             button_left += BUTTON_WIDTH;
+        }
+        Ok(())
+    }
+
+    /// How far this title has to scroll to get back to where it started, or
+    /// `None` if it already fits.
+    pub fn scroll_distance(&self, title: &str) -> Result<Option<f32>> {
+        let room = self.buttons_left() - PADDING - TEXT_LEFT;
+        let mut measured = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            // Lay it out with far more room than it needs, to get its full width.
+            self.lay_out(title, TITLE_SIZE, 10_000.0)?
+                .GetMetrics(&mut measured)?;
+        }
+        let width = measured.widthIncludingTrailingWhitespace;
+        Ok((width > room).then_some(width + SCROLL_GAP))
+    }
+
+    /// Draws the title partway through scrolling. A second copy follows the
+    /// first, so it runs smoothly back round to the start.
+    fn draw_scrolling_title(&self, title: &str, scroll: f32) -> Result<()> {
+        let layout = self.lay_out(title, TITLE_SIZE, 10_000.0)?;
+        let distance = self.scroll_distance(title)?.unwrap_or_default();
+        // Only draw inside this area, so the text slides out of sight at the
+        // cover and the buttons instead of running over them.
+        let area = D2D_RECT_F {
+            left: TEXT_LEFT,
+            top: 0.0,
+            right: self.buttons_left() - PADDING,
+            bottom: self.height,
+        };
+        unsafe {
+            let brush = self.canvas.CreateSolidColorBrush(&TEXT, None)?;
+            self.canvas
+                .PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
+            for x in [TEXT_LEFT - scroll, TEXT_LEFT - scroll + distance] {
+                let position = Vector2 { x, y: 4.0 };
+                self.canvas
+                    .DrawTextLayout(position, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+            self.canvas.PopAxisAlignedClip();
         }
         Ok(())
     }
@@ -403,6 +454,19 @@ impl Painter {
         right: f32,
         color: &D2D1_COLOR_F,
     ) -> Result<()> {
+        let layout = self.lay_out(text, size, right - left - PADDING)?;
+        unsafe {
+            let brush = self.canvas.CreateSolidColorBrush(color, None)?;
+            let position = Vector2 { x: left, y: top };
+            self.canvas
+                .DrawTextLayout(position, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+        Ok(())
+    }
+
+    /// Works out where each letter goes, in capitals. Text that's wider than
+    /// `room` gets cut off with "..." at the end.
+    fn lay_out(&self, text: &str, size: f32, room: f32) -> Result<IDWriteTextLayout1> {
         // Windows wants text as a list of 16-bit numbers.
         let letters: Vec<u16> = text.to_uppercase().encode_utf16().collect();
         unsafe {
@@ -425,20 +489,15 @@ impl Painter {
 
             let layout: IDWriteTextLayout1 = self
                 .writer
-                .CreateTextLayout(&letters, &format, right - left - PADDING, size * 1.5)?
+                .CreateTextLayout(&letters, &format, room, size * 1.5)?
                 .cast()?;
             let everything = DWRITE_TEXT_RANGE {
                 startPosition: 0,
                 length: letters.len() as u32,
             };
             layout.SetCharacterSpacing(0.0, size * LETTER_SPACING, 0.0, everything)?;
-
-            let brush = self.canvas.CreateSolidColorBrush(color, None)?;
-            let position = Vector2 { x: left, y: top };
-            self.canvas
-                .DrawTextLayout(position, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            Ok(layout)
         }
-        Ok(())
     }
 }
 

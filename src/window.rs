@@ -12,6 +12,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Shell::{
+    QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GWL_STYLE,
     GetForegroundWindow, GetWindowRect, HWND_TOP, IDC_ARROW, KillTimer, LoadCursorW, MA_NOACTIVATE,
@@ -34,6 +37,16 @@ const SONG_CHANGED: u32 = WM_APP;
 // Windows' message for "the mouse has left".
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
+/// What a long title is doing.
+#[derive(Clone, Copy, PartialEq)]
+enum Scroll {
+    Still,
+    /// About to move, once the timer goes off.
+    Waiting,
+    /// Moving, since this moment.
+    Moving(Instant),
+}
+
 /// What the bar remembers while it's open.
 struct Bar {
     window: HWND,
@@ -49,6 +62,9 @@ struct Bar {
     // How lit up each button is, from 0 (plain) to 1 (solid block).
     glow: [f32; BUTTONS.len()],
     last_frame: Instant,
+    scroll: Scroll,
+    // Whether the mouse is on the bar, but not on a button.
+    on_text: bool,
     // The window you were using before the mouse reached the bar.
     last_used: HWND,
 }
@@ -69,6 +85,14 @@ const FADE_SECONDS: f32 = 0.12;
 // Our number for the fade's timer, and how often to ask for it to go off.
 const FADE_TIMER: usize = 1;
 const FADE_TIMER_MS: u32 = 10;
+
+/// How fast long titles scroll, in pixels per second.
+const SCROLL_SPEED: f32 = 40.0;
+const SCROLL_TIMER: usize = 2;
+const SCROLL_TIMER_MS: u32 = 10;
+// How long to wait before scrolling, for a new song and for the mouse.
+const NEW_SONG_DELAY_MS: u32 = 2000;
+const MOUSE_DELAY_MS: u32 = 300;
 
 /// Puts the bar on the taskbar. `app` is the hidden window from app.rs.
 pub fn open_bar(app: HWND) -> Result<()> {
@@ -131,6 +155,8 @@ fn attach(window: HWND, taskbar: HWND, app: HWND) -> Result<()> {
             hovered: None,
             glow: [0.0; BUTTONS.len()],
             last_frame: Instant::now(),
+            scroll: Scroll::Still,
+            on_text: false,
             last_used: HWND::default(),
         };
         bar.paint()?;
@@ -178,15 +204,70 @@ impl Bar {
     /// Collects the worker's news, and redraws the bar if there is any.
     fn refresh(&mut self) -> Result<()> {
         if let Some(song) = self.worker.latest() {
+            let title = |song: &Option<NowPlaying>| song.as_ref().map(|s| s.title.clone());
+            let is_new = title(&song) != title(&self.song);
             self.song = song;
             // Without its cover, the bar is still useful, so carry on.
             report(self.load_cover());
             // The icons by the clock may have moved since last time.
             place(self.window, self.taskbar)?;
+            if is_new {
+                self.stop_scroll();
+                // Don't spend anything on this while a game has the screen.
+                if !is_fullscreen() {
+                    self.start_scroll(NEW_SONG_DELAY_MS)?;
+                }
+            }
             self.paint()?;
         }
         Ok(())
     }
+    /// Scrolls the title round once, after a short wait. Does nothing if the
+    /// title fits, or is already scrolling.
+    fn start_scroll(&mut self, delay_ms: u32) -> Result<()> {
+        let Some(song) = &self.song else {
+            return Ok(());
+        };
+        if self.scroll == Scroll::Still && self.painter.scroll_distance(&song.title)?.is_some() {
+            self.scroll = Scroll::Waiting;
+            unsafe { SetTimer(Some(self.window), SCROLL_TIMER, delay_ms, None) };
+        }
+        Ok(())
+    }
+
+    fn stop_scroll(&mut self) {
+        if self.scroll != Scroll::Still {
+            self.scroll = Scroll::Still;
+            let _ = unsafe { KillTimer(Some(self.window), SCROLL_TIMER) };
+        }
+    }
+
+    /// Runs each time the scroll's timer goes off.
+    fn scroll_step(&mut self) -> Result<()> {
+        if self.scroll == Scroll::Waiting {
+            // The wait is over, so start moving, with a much quicker timer.
+            self.scroll = Scroll::Moving(Instant::now());
+            unsafe { SetTimer(Some(self.window), SCROLL_TIMER, SCROLL_TIMER_MS, None) };
+        }
+        let distance = match &self.song {
+            Some(song) => self.painter.scroll_distance(&song.title)?,
+            None => None,
+        };
+        // Stop once the title has gone all the way round.
+        if self.scrolled() >= distance.unwrap_or_default() {
+            self.stop_scroll();
+        }
+        self.paint()
+    }
+
+    /// How far the title has moved so far.
+    fn scrolled(&self) -> f32 {
+        match self.scroll {
+            Scroll::Moving(start) => start.elapsed().as_secs_f32() * SCROLL_SPEED,
+            _ => 0.0,
+        }
+    }
+
     /// Gives the painter the current song's cover.
     fn load_cover(&mut self) -> Result<()> {
         let image = self.song.as_ref().map(|song| song.cover.as_slice());
@@ -199,6 +280,36 @@ impl Bar {
         self.painter.button_at(x)
     }
 
+    /// Reacts to the mouse moving over the bar.
+    fn mouse_moved(&mut self, x: i32) -> Result<()> {
+        self.remember_focus();
+        let button = self.button_at(x);
+        let was_on_text = self.on_text;
+        self.on_text = button.is_none();
+
+        if self.on_text && !was_on_text {
+            self.ask_about_leaving()?;
+            self.start_scroll(MOUSE_DELAY_MS)?;
+        }
+        self.hover(button)
+    }
+
+    fn mouse_left(&mut self) -> Result<()> {
+        self.on_text = false;
+        self.hover(None)
+    }
+
+    /// Asks Windows to tell us when the mouse leaves the bar.
+    fn ask_about_leaving(&self) -> Result<()> {
+        let mut request = TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: self.window,
+            ..Default::default()
+        };
+        unsafe { TrackMouseEvent(&mut request) }
+    }
+
     /// Remembers which button the mouse is on, and starts a fade if that changed.
     fn hover(&mut self, button: Option<Button>) -> Result<()> {
         if button == self.hovered {
@@ -206,20 +317,12 @@ impl Bar {
         }
         self.hovered = button;
         if button.is_some() {
-            // Ask Windows to tell us when the mouse leaves the bar.
-            let mut request = TRACKMOUSEEVENT {
-                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: self.window,
-                ..Default::default()
-            };
-            unsafe { TrackMouseEvent(&mut request)? };
+            self.ask_about_leaving()?;
         }
         self.last_frame = Instant::now();
         unsafe { SetTimer(Some(self.window), FADE_TIMER, FADE_TIMER_MS, None) };
         Ok(())
     }
-
     /// Draws the next step of the fade. The timer only runs during a fade, so
     /// the bar does nothing at all the rest of the time.
     fn fade(&mut self) -> Result<()> {
@@ -270,14 +373,32 @@ impl Bar {
     }
 
     fn paint(&mut self) -> Result<()> {
-        if self.painter.draw(self.song.as_ref(), &self.glow).is_err() {
+        let scroll = self.scrolled();
+        if self
+            .painter
+            .draw(self.song.as_ref(), &self.glow, scroll)
+            .is_err()
+        {
             // Windows can take the canvas away, so make a new one and retry.
             self.painter = Painter::new(self.window)?;
             report(self.load_cover());
-            self.painter.draw(self.song.as_ref(), &self.glow)?;
+            self.painter.draw(self.song.as_ref(), &self.glow, scroll)?;
         }
         Ok(())
     }
+}
+
+/// Checks whether a game, video or presentation is filling the screen.
+fn is_fullscreen() -> bool {
+    let state = unsafe { SHQueryUserNotificationState() };
+    state.is_ok_and(|state| {
+        [
+            QUNS_BUSY,
+            QUNS_RUNNING_D3D_FULL_SCREEN,
+            QUNS_PRESENTATION_MODE,
+        ]
+        .contains(&state)
+    })
 }
 
 /// Makes a function that sends `message` to the bar. The worker runs it on its own
@@ -318,18 +439,20 @@ extern "system" fn handle_message(
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
-                with_bar(|bar| {
-                    bar.remember_focus();
-                    bar.hover(bar.button_at(mouse_x(lparam)))
-                });
+                with_bar(|bar| bar.mouse_moved(mouse_x(lparam)));
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
-                with_bar(|bar| bar.hover(None));
+                with_bar(Bar::mouse_left);
                 LRESULT(0)
             }
+            // `wparam` says which of our two timers went off.
             WM_TIMER => {
-                with_bar(Bar::fade);
+                if wparam.0 == SCROLL_TIMER {
+                    with_bar(Bar::scroll_step);
+                } else {
+                    with_bar(Bar::fade);
+                }
                 LRESULT(0)
             }
             WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
