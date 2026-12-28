@@ -104,6 +104,12 @@ fn watch() -> Result<()> {
         Ok(())
     }))?;
 
+    // Ask Windows to post a note whenever it's paused or played.
+    let playback_sender = sender.clone();
+    session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+        let _ = playback_sender.send(());
+        Ok(())
+    }))?;
     let mut last_line = String::new();
     loop {
         if let Some(song) = get_now_playing()? {
