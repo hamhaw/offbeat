@@ -30,7 +30,7 @@ use windows::core::{PCWSTR, Result, w};
 
 use crate::app::report;
 use crate::buttons::{Button, FADE_SECONDS, fade_buttons};
-use crate::media::{NowPlaying, Progress};
+use crate::media::{Action, NowPlaying, Progress};
 use crate::paint::{BUTTONS, Change, Motion, Painter};
 use crate::panel;
 use crate::panel_paint::PANEL_BUTTONS;
@@ -45,6 +45,8 @@ const NEXT_FRAME: u32 = WM_APP + 2;
 // The panel sends us these: a button of its was pressed, or it needs drawing.
 pub const PANEL_PRESSED: u32 = WM_APP + 3;
 pub const PANEL_CHANGED: u32 = WM_APP + 4;
+// Or its progress line was dragged to a new place.
+pub const PANEL_DRAGGED: u32 = WM_APP + 5;
 
 // Windows' message for "the mouse has left".
 pub const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -677,6 +679,17 @@ impl Bar {
         self.worker.ask(button.action());
     }
 
+    /// Jumps to another part of the song. `share` is how far through, from 0 to 1.
+    fn jump(&mut self, share: f32) -> Result<()> {
+        if let Some(progress) = &self.progress {
+            let progress = progress.jump(share);
+            self.worker.ask(Action::JumpTo(progress.position));
+            // Show it straight away, instead of waiting for Spotify to agree.
+            self.progress = Some(progress);
+        }
+        self.paint()
+    }
+
     fn paint(&mut self) -> Result<()> {
         let is_playing = self.is_playing();
         let motion = Motion {
@@ -777,6 +790,11 @@ extern "system" fn handle_message(
                         Ok(())
                     });
                 }
+                LRESULT(0)
+            }
+            PANEL_DRAGGED => {
+                // Turns the number back into what the panel's `drop_line` sent.
+                with_bar(|bar| bar.jump(f32::from_bits(wparam.0 as u32)));
                 LRESULT(0)
             }
             PANEL_CHANGED => {

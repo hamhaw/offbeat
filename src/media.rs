@@ -54,7 +54,7 @@ pub enum Repeat {
 /// How far through the song we were, the last time Spotify told us.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Progress {
-    position: TimeSpan,
+    pub position: TimeSpan,
     length: TimeSpan,
     updated: DateTime,
 }
@@ -69,6 +69,16 @@ pub struct Played {
 }
 
 impl Progress {
+    /// The same song, but as if we'd just jumped to this `share` of it.
+    pub fn jump(&self, share: f32) -> Progress {
+        let ticks = self.length.ticks() as f64 * share as f64;
+        Progress {
+            position: TimeSpan::from_ticks(ticks as i64),
+            updated: DateTime::now(),
+            ..*self // the rest stays the same
+        }
+    }
+
     /// Works out how far through the song we are right now.
     ///
     /// Spotify only tells us every few seconds, so while it's playing we add on
@@ -97,6 +107,8 @@ pub enum Action {
     Previous,
     Repeat,
     Shuffle,
+    /// Go to this point in the song.
+    JumpTo(TimeSpan),
 }
 
 /// Prints the current song.
@@ -226,6 +238,10 @@ pub fn send(action: Action) -> Result<()> {
         ),
         Action::Next => (session.TrySkipNextAsync()?, "Skipping to next song."),
         Action::Previous => (session.TrySkipPreviousAsync()?, "Going back."),
+        Action::JumpTo(position) => (
+            session.TryChangePlaybackPositionAsync(position.ticks())?,
+            "Jumping to another part of the song.",
+        ),
         Action::Repeat => {
             // Repeat has three modes, so read the current one and pick the next.
             let current = session.GetPlaybackInfo()?.AutoRepeatMode()?.Value()?;

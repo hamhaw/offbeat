@@ -10,7 +10,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_ESCAPE, VK_LBUTTON,
+};
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
     RIDEV_INPUTSINK, RIDEV_REMOVE, RegisterRawInputDevices,
@@ -19,9 +21,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetForegroundWindow,
     GetWindowRect, IDC_ARROW, KillTimer, LoadCursorW, PostMessageW, RI_MOUSE_LEFT_BUTTON_DOWN,
     RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, RegisterClassW, SW_SHOWNOACTIVATE,
-    SetForegroundWindow, SetTimer, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_INPUT,
-    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
+    SetForegroundWindow, SetTimer, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED,
+    WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -31,7 +33,8 @@ use crate::media::NowPlaying;
 use crate::paint::Motion;
 use crate::panel_paint::{PANEL_BUTTONS, PanelPainter};
 use crate::window::{
-    FADE_TIMER_MS, PANEL_CHANGED, PANEL_PRESSED, WM_MOUSELEAVE, ask_about_leaving, mouse_x,
+    FADE_TIMER_MS, PANEL_CHANGED, PANEL_DRAGGED, PANEL_PRESSED, WM_MOUSELEAVE, ask_about_leaving,
+    mouse_x,
 };
 
 // Messages the panel sends to itself.
@@ -307,6 +310,80 @@ impl Panel {
         self.tell_bar(PANEL_CHANGED, 0)
     }
 
+    fn mouse_moved(&mut self, x: i32, y: i32) -> Result<()> {
+        if self.painter.dragged.is_some() {
+            return self.drag_line(x);
+        }
+        self.point_at_line(self.painter.is_on_line(x, y))?;
+        self.hover(self.painter.button_at(x, y))
+    }
+
+    fn mouse_left(&mut self) -> Result<()> {
+        self.point_at_line(false)?;
+        self.hover(None)
+    }
+
+    /// Shows or hides the marker on the progress line.
+    fn point_at_line(&mut self, on_line: bool) -> Result<()> {
+        if on_line == self.painter.on_line {
+            return Ok(());
+        }
+        self.painter.on_line = on_line;
+        if on_line {
+            ask_about_leaving(self.window)?;
+        }
+        self.tell_bar(PANEL_CHANGED, 0)
+    }
+
+    /// Starts dragging, if the mouse went down on the progress line.
+    fn mouse_down(&mut self, x: i32, y: i32) -> Result<()> {
+        if !self.painter.is_on_line(x, y) {
+            return Ok(());
+        }
+        // Until you let go, tell us about the mouse even outside the panel.
+        unsafe { SetCapture(self.window) };
+        self.drag_line(x)
+    }
+
+    fn drag_line(&mut self, x: i32) -> Result<()> {
+        let share = Some(self.painter.share_at(x));
+        if share == self.painter.dragged {
+            return Ok(()); // the mouse only went up or down
+        }
+        self.painter.dragged = share;
+        self.tell_bar(PANEL_CHANGED, 0)
+    }
+
+    /// Forgets about dragging, so the song carries on from where it was.
+    fn cancel_drag(&mut self) -> Result<()> {
+        if self.painter.dragged.take().is_none() {
+            return Ok(());
+        }
+        self.tell_bar(PANEL_CHANGED, 0)
+    }
+
+    /// Escape cancels a drag if there is one, and closes the panel if not.
+    fn escape(&mut self) -> Result<()> {
+        if self.painter.dragged.is_some() {
+            return self.cancel_drag();
+        }
+        self.close()
+    }
+
+    fn mouse_up(&mut self, x: i32, y: i32) -> Result<()> {
+        // `take` gives us the value and leaves `None`, which ends the drag.
+        match self.painter.dragged.take() {
+            Some(share) => self.drop_line(share),
+            None => self.click(x, y),
+        }
+    }
+
+    /// Tells the bar where the line was dropped. Messages can only carry whole
+    /// numbers, so this sends the bits that make up our decimal one.
+    fn drop_line(&self, share: f32) -> Result<()> {
+        self.tell_bar(PANEL_DRAGGED, share.to_bits() as usize)
+    }
+
     /// Tells the bar if a button was pressed, as it's the one that can talk to
     /// Spotify.
     fn click(&self, x: i32, y: i32) -> Result<()> {
@@ -454,22 +531,32 @@ extern "system" fn handle_message(
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
-                with_panel(|panel| {
-                    let button = panel.painter.button_at(mouse_x(lparam), mouse_y(lparam));
-                    panel.hover(button)
-                });
+                with_panel(|panel| panel.mouse_moved(mouse_x(lparam), mouse_y(lparam)));
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
-                with_panel(|panel| panel.hover(None));
+                with_panel(Panel::mouse_left);
                 LRESULT(0)
             }
             WM_TIMER => {
                 with_panel(Panel::fade);
                 LRESULT(0)
             }
+            WM_LBUTTONDOWN => {
+                with_panel(|panel| panel.mouse_down(mouse_x(lparam), mouse_y(lparam)));
+                LRESULT(0)
+            }
             WM_LBUTTONUP => {
-                with_panel(|panel| panel.click(mouse_x(lparam), mouse_y(lparam)));
+                with_panel(|panel| panel.mouse_up(mouse_x(lparam), mouse_y(lparam)));
+                // Only once the panel isn't in use, because Windows answers this
+                // straight away with the message below.
+                let _ = ReleaseCapture();
+                LRESULT(0)
+            }
+            // We no longer hear about the mouse everywhere. If you were still
+            // dragging, something interrupted it.
+            WM_CAPTURECHANGED => {
+                with_panel(Panel::cancel_drag);
                 LRESULT(0)
             }
             WM_INPUT => {
@@ -480,7 +567,8 @@ extern "system" fn handle_message(
                 DefWindowProcW(window, message, wparam, lparam)
             }
             WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
-                with_panel(Panel::close);
+                with_panel(Panel::escape);
+                let _ = ReleaseCapture();
                 LRESULT(0)
             }
             // Let Windows deal with everything else in its usual way.

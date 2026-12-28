@@ -23,6 +23,11 @@ const TITLE_TOP: f32 = 262.0;
 const ARTIST_TOP: f32 = 284.0;
 const ALBUM_TOP: f32 = 302.0;
 const PROGRESS_TOP: f32 = 328.0;
+/// How far above and below the line still counts as being on it.
+const PROGRESS_REACH: f32 = 8.0;
+/// The marker that shows where you are on the line.
+const MARKER_WIDTH: f32 = 3.0;
+const MARKER_HEIGHT: f32 = 9.0;
 const TIMES_TOP: f32 = 334.0;
 const BUTTONS_TOP: f32 = 352.0;
 
@@ -53,6 +58,8 @@ struct Look {
     scroll: f32,
     seconds: Option<i64>,
     glow: [f32; PANEL_BUTTONS.len()],
+    on_line: bool,
+    dragged: Option<f32>,
 }
 
 pub struct PanelPainter {
@@ -64,6 +71,10 @@ pub struct PanelPainter {
     buttons: Vec<(&'static [Shape], bool)>,
     /// How lit up each button is by the mouse, from 0 to 1.
     pub glow: [f32; PANEL_BUTTONS.len()],
+    /// Whether the mouse is on the progress line.
+    pub on_line: bool,
+    /// Where the line is being dragged to, from 0 to 1.
+    pub dragged: Option<f32>,
     // What the picture shows now, or `None` if it needs drawing again.
     drawn: Option<Look>,
 }
@@ -76,6 +87,8 @@ impl PanelPainter {
             old: None,
             buttons: Vec::new(),
             glow: [0.0; PANEL_BUTTONS.len()],
+            on_line: false,
+            dragged: None,
             drawn: None,
         })
     }
@@ -108,6 +121,8 @@ impl PanelPainter {
     /// Keeps the current song to one side, so it can slide away.
     pub fn keep_old_song(&mut self) {
         self.old = self.current.take();
+        // You were dragging along a song that has now finished.
+        self.dragged = None;
     }
 
     pub fn forget_old_song(&mut self) {
@@ -134,6 +149,8 @@ impl PanelPainter {
             scroll: motion.scroll,
             seconds: motion.progress.as_ref().map(|played| played.seconds),
             glow: self.glow,
+            on_line: self.on_line,
+            dragged: self.dragged,
         };
         if motion.change.is_none() && self.drawn.as_ref() == Some(&look) {
             return Ok(false);
@@ -179,6 +196,20 @@ impl PanelPainter {
         PANEL_BUTTONS.get(index).copied()
     }
 
+    /// Checks whether this spot, in real pixels, is on the progress line.
+    pub fn is_on_line(&self, x: i32, y: i32) -> bool {
+        let (x, y) = (x as f32 / self.canvas.scale, y as f32 / self.canvas.scale);
+        let line = PADDING..=self.canvas.width - PADDING;
+        line.contains(&x) && (y - PROGRESS_TOP).abs() <= PROGRESS_REACH
+    }
+
+    /// How far along the line this is, from 0 to 1. Going past an end counts as
+    /// being at that end.
+    pub fn share_at(&self, x: i32) -> f32 {
+        let from_left = x as f32 / self.canvas.scale - PADDING;
+        (from_left / (self.canvas.width - PADDING * 2.0)).clamp(0.0, 1.0)
+    }
+
     fn draw_buttons(&self) -> Result<()> {
         let mut left = PADDING;
         for ((icon, is_on), glow) in self.buttons.iter().zip(self.glow) {
@@ -222,8 +253,20 @@ impl PanelPainter {
     fn draw_progress(&self, played: &Played) -> Result<()> {
         let canvas = &self.canvas;
         let right = canvas.width - PADDING;
-        canvas.draw_progress(PADDING, right, PROGRESS_TOP, played.share)?;
-        let (now, end) = (clock(played.seconds), clock(played.length));
+        // While you drag, show where you'd end up instead of where the song is.
+        let (share, seconds) = match self.dragged {
+            Some(share) => (share, (played.length as f32 * share) as i64),
+            None => (played.share, played.seconds),
+        };
+        canvas.draw_progress(PADDING, right, PROGRESS_TOP, share)?;
+        if self.on_line || self.dragged.is_some() {
+            // Its middle goes at the end of the played part, on a whole pixel.
+            let middle = (PADDING + (right - PADDING) * share).round();
+            let left = middle - (MARKER_WIDTH - 1.0) / 2.0;
+            let top = PROGRESS_TOP - (MARKER_HEIGHT - 1.0) / 2.0;
+            canvas.fill(area(left, top, MARKER_WIDTH, MARKER_HEIGHT), TEXT)?;
+        }
+        let (now, end) = (clock(seconds), clock(played.length));
         canvas.draw_text(&now, TEXT_SIZE, PADDING, TIMES_TOP, MUTED)?;
         canvas.draw_text_right(&end, TEXT_SIZE, right, TIMES_TOP, MUTED)
     }
