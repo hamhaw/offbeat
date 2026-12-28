@@ -174,7 +174,7 @@ pub fn open_bar() -> Result<()> {
             lpfnWndProc: Some(handle_message),
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: w!("SpotifyDashBar"),
+            lpszClassName: w!("OffbeatBar"),
             ..Default::default()
         };
         RegisterClassW(&class);
@@ -185,7 +185,7 @@ pub fn open_bar() -> Result<()> {
             // means we give Windows a finished picture to show.
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class.lpszClassName,
-            w!("Spotify dash"),
+            w!("Offbeat"),
             // A plain rectangle with no title bar or border.
             WS_POPUP,
             0,

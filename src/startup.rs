@@ -17,7 +17,7 @@ use windows::core::{HSTRING, PCWSTR, Result, w};
 const LIST: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const SWITCHES: PCWSTR =
     w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
-const NAME: PCWSTR = w!("Spotify dash");
+const NAME: PCWSTR = w!("Offbeat");
 
 /// Checks whether Windows will really open us when you sign in.
 pub fn is_on() -> bool {

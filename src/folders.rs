@@ -1,7 +1,7 @@
 // Your own folders for playlists, and the file they're saved in.
 //
 // Spotify doesn't tell other apps about its folders, so these are ours. They
-// only exist on this PC, in %APPDATA%\Spotify dash\folders.json.
+// only exist on this PC, in %APPDATA%\Offbeat\folders.json.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -71,11 +71,7 @@ pub fn save(saved: &Saved) -> Result<()> {
 
 fn file() -> Option<PathBuf> {
     let home = std::env::var_os("APPDATA")?;
-    Some(
-        PathBuf::from(home)
-            .join("Spotify dash")
-            .join("folders.json"),
-    )
+    Some(PathBuf::from(home).join("Offbeat").join("folders.json"))
 }
 
 fn to_text(saved: &Saved) -> Result<String> {

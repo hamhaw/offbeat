@@ -219,7 +219,7 @@ impl Panel {
                 lpfnWndProc: Some(handle_message),
                 hInstance: instance,
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
-                lpszClassName: w!("SpotifyDashPanel"),
+                lpszClassName: w!("OffbeatPanel"),
                 ..Default::default()
             };
             // Does nothing if we've opened the panel before.
@@ -230,7 +230,7 @@ impl Panel {
                 // TOPMOST keeps it above your other windows.
                 WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 class.lpszClassName,
-                w!("Spotify dash panel"),
+                w!("Offbeat panel"),
                 WS_POPUP,
                 0,
                 0,

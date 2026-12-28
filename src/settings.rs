@@ -8,7 +8,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::core::{PCWSTR, Result, w};
 
-const FOLDER: PCWSTR = w!("Software\\Spotify dash");
+const FOLDER: PCWSTR = w!("Software\\Offbeat");
 const REMEMBER_PLAYLISTS: PCWSTR = w!("RememberPlaylists");
 const PLAYLISTS_OPEN: PCWSTR = w!("PlaylistsOpen");
 

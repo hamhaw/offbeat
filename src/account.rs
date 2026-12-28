@@ -73,7 +73,7 @@ const OPEN_TIME: Duration = Duration::from_secs(25);
 const TRY_AGAIN_AFTER: Duration = Duration::from_millis(1000);
 
 /// The name of our entry in Credential Manager.
-const ENTRY: PCWSTR = w!("spotify-dash");
+const ENTRY: PCWSTR = w!("offbeat");
 
 /// What Credential Manager keeps for us.
 struct Account {
@@ -465,7 +465,7 @@ fn read_visit(mut visitor: TcpStream, state: &str) -> Option<Result<String>> {
         None => ("404 Not Found", "There's nothing here."),
     };
     let page = format!(
-        "<!DOCTYPE html><title>Spotify dash</title><body style=\"background:#121316;\
+        "<!DOCTYPE html><title>Offbeat</title><body style=\"background:#121316;\
          color:#f2f1ee;font:14px monospace;padding:32px\">{message}"
     );
     let length = page.len();

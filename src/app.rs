@@ -35,7 +35,7 @@ const MENU_WANTED: u32 = WM_APP + 2;
 /// How many pieces of mouse and keyboard news to handle in one go.
 const MOST_INPUT: u32 = 100;
 
-const CLASS: PCWSTR = w!("SpotifyDashApp");
+const CLASS: PCWSTR = w!("OffbeatApp");
 static ICON: &[u8] = include_bytes!("../assets/tray.png");
 
 // Numbers we give the menu's choices, so we can tell which was picked.
@@ -49,7 +49,7 @@ pub fn run() -> Result<()> {
     unsafe {
         // Only one copy at a time, or there'd be two bars on top of each other.
         if FindWindowW(CLASS, PCWSTR::null()).is_ok() {
-            println!("Spotify dash is already open.");
+            println!("Offbeat is already open.");
             return Ok(());
         }
 
@@ -67,7 +67,7 @@ pub fn run() -> Result<()> {
         let window = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             CLASS,
-            w!("Spotify dash"),
+            w!("Offbeat"),
             WS_POPUP,
             0,
             0,
@@ -139,7 +139,7 @@ fn icon_details(window: HWND) -> NOTIFYICONDATAW {
         ..Default::default()
     };
     // The text shown when you hover over the icon.
-    for (space, letter) in details.szTip.iter_mut().zip("Spotify dash".encode_utf16()) {
+    for (space, letter) in details.szTip.iter_mut().zip("Offbeat".encode_utf16()) {
         *space = letter;
     }
     details
