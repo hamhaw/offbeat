@@ -30,6 +30,7 @@ fn main() {
         "" => show_now_playing(),
         "pause" => pause(),
         "play" => play(),
+        "next" => next(),
         // `_` matches anything not listed above.
         _ => {
             println!("I don't know the command: {command}");
@@ -90,7 +91,22 @@ fn play() -> Result<()> {
     }
     Ok(())
 }
-
+/// Skips to the next song on Spotify.
+fn next() -> Result<()> {
+    match find_spotify()? {
+        Some(session) => {
+            // Windows passes our request to Spotify and tells us if it was accepted.
+            let accepted = session.TrySkipNextAsync()?.join()?;
+            if accepted {
+                println!("Skipping to next song.");
+            } else {
+                println!("Spotify didn't accept that.");
+            }
+        }
+        None => println!("Spotify isn't open, or hasn't played anything yet."),
+    }
+    Ok(())
+}
 /// Reads the current song from Spotify, or `None` if Spotify wasn't found.
 fn get_now_playing() -> Result<Option<NowPlaying>> {
     // If Spotify wasn't found, there is no song to read, so stop here.
