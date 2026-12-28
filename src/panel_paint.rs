@@ -1,22 +1,37 @@
 // Draws the panel's contents. The tools it uses are in canvas.rs.
+//
+// The picture always has two parts: playlists on the left, and the player on the
+// right. The left one stays cut off until you slide it out.
 
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::core::Result;
 
-use crate::buttons::{BLOCK_SIZE, Button, draw_button};
+use crate::buttons::{BLOCK_SIZE, Button, CLOSE_LIST_ICON, draw_button};
 use crate::canvas::{Canvas, MUTED, PreparedLine, Shape, TEXT, area, fade};
 use crate::media::{NowPlaying, Played};
 use crate::paint::Motion;
+use crate::window::BAR_WIDTH;
 
 // Sizes at 100% display scaling. "Top" is counted from the top of the panel.
+/// With the playlists out, the panel is exactly as wide as the bar.
+pub const PANEL_WIDTH: i32 = BAR_WIDTH;
+pub const PANEL_HEIGHT: i32 = 396;
 const PADDING: f32 = 16.0;
+const PLAYER_WIDTH: f32 = 232.0;
+/// The playlists get the space that the player leaves.
+const SIDE_WIDTH: f32 = PANEL_WIDTH as f32 - PLAYER_WIDTH;
+// The edges of the player's contents, and the space between them.
+const LEFT: f32 = SIDE_WIDTH + PADDING;
+const RIGHT: f32 = PANEL_WIDTH as f32 - PADDING;
+const ROOM: f32 = RIGHT - LEFT;
 const CORNER_GAP: f32 = 4.0;
 const CORNER_LENGTH: f32 = 12.0;
 
 const TITLE_SIZE: f32 = 14.0;
 const TEXT_SIZE: f32 = 11.0;
 
+const LIST_BUTTON_TOP: f32 = 16.0;
 const HEADING_TOP: f32 = 23.0;
 const COVER_TOP: f32 = 52.0;
 const TITLE_TOP: f32 = 262.0;
@@ -35,13 +50,24 @@ const BUTTONS_TOP: f32 = 352.0;
 /// last line up with the edges of the cover.
 const BUTTON_STEP: f32 = 43.0;
 
-/// The panel's buttons in order, from left to right.
-pub const PANEL_BUTTONS: [Button; 5] = [
+const SETUP_TOP: f32 = 56.0;
+const SETUP_LINE_HEIGHT: f32 = 18.0;
+/// Shown until there's a Spotify developer app to get playlists with.
+const SETUP_MESSAGE: [&str; 4] = [
+    "Your playlists need a",
+    "free Spotify developer",
+    "app. Everything else",
+    "works without one.",
+];
+
+/// The panel's buttons: a row from left to right, then the one at the top.
+pub const PANEL_BUTTONS: [Button; 6] = [
     Button::Shuffle,
     Button::Previous,
     Button::PlayPause,
     Button::Next,
     Button::Repeat,
+    Button::Playlists,
 ];
 
 /// A song that's ready to draw.
@@ -60,6 +86,7 @@ struct Look {
     glow: [f32; PANEL_BUTTONS.len()],
     on_line: bool,
     dragged: Option<f32>,
+    side_open: bool,
 }
 
 pub struct PanelPainter {
@@ -75,20 +102,30 @@ pub struct PanelPainter {
     pub on_line: bool,
     /// Where the line is being dragged to, from 0 to 1.
     pub dragged: Option<f32>,
+    /// Whether the playlists are out, or on their way.
+    pub side_open: bool,
+    /// How far out they are so far, from 0 to 1.
+    pub side: f32,
+    // How many real pixels are cut off the left of the picture.
+    cut: i32,
     // What the picture shows now, or `None` if it needs drawing again.
     drawn: Option<Look>,
 }
 
 impl PanelPainter {
     pub fn new(window: HWND) -> Result<PanelPainter> {
+        let canvas = Canvas::new(window)?;
         Ok(PanelPainter {
-            canvas: Canvas::new(window)?,
+            cut: (SIDE_WIDTH * canvas.scale).round() as i32,
+            canvas,
             current: None,
             old: None,
             buttons: Vec::new(),
             glow: [0.0; PANEL_BUTTONS.len()],
             on_line: false,
             dragged: None,
+            side_open: false,
+            side: 0.0,
             drawn: None,
         })
     }
@@ -100,8 +137,7 @@ impl PanelPainter {
         for button in PANEL_BUTTONS {
             self.buttons.push((button.icon(song), button.is_on(song)));
         }
-        let room = self.canvas.width - PADDING * 2.0;
-        let line = |text: &str, size| self.canvas.prepare_line(text, size, room);
+        let line = |text: &str, size| self.canvas.prepare_line(text, size, ROOM);
         let mut prepared = PreparedSong {
             title: line(&song.title, TITLE_SIZE)?,
             artist: line(&song.artist, TEXT_SIZE)?,
@@ -109,7 +145,7 @@ impl PanelPainter {
             cover: None,
         };
         // The cover is a square, as wide as the text.
-        let cover = self.canvas.prepare_cover(&song.cover, room);
+        let cover = self.canvas.prepare_cover(&song.cover, ROOM);
         if let Ok(cover) = &cover {
             prepared.cover = cover.clone();
         }
@@ -151,16 +187,16 @@ impl PanelPainter {
             glow: self.glow,
             on_line: self.on_line,
             dragged: self.dragged,
+            side_open: self.side_open,
         };
         if motion.change.is_none() && self.drawn.as_ref() == Some(&look) {
             return Ok(false);
         }
 
-        let right = self.canvas.width - PADDING;
         self.canvas.draw(|| {
-            self.canvas.draw_corners(CORNER_GAP, CORNER_LENGTH)?;
+            self.draw_side()?;
             self.canvas
-                .draw_text_right("Now playing", TEXT_SIZE, right, HEADING_TOP, MUTED)?;
+                .draw_text_right("Now playing", TEXT_SIZE, RIGHT, HEADING_TOP, MUTED)?;
             if let Some(played) = &motion.progress {
                 self.draw_progress(played)?;
             }
@@ -183,46 +219,103 @@ impl PanelPainter {
         Ok(true)
     }
 
-    /// Works out which button is at this spot, if any, in real pixels. The space
-    /// around each block counts too, so they're easy to hit.
+    /// Slides the playlists to `side`, from 0 (put away) to 1. This happens on
+    /// every frame, so it only draws the strip that changes.
+    pub fn slide_to(&mut self, side: f32) -> Result<()> {
+        self.side = side;
+        let hidden = SIDE_WIDTH * (1.0 - self.eased_side());
+        self.cut = (hidden * self.canvas.scale).round() as i32;
+        let strip = area(0.0, 0.0, LEFT, self.canvas.height);
+        self.canvas.draw_part(strip, || self.draw_side())
+    }
+
+    /// Starts quickly and slows down towards the end, like the other slides.
+    fn eased_side(&self) -> f32 {
+        1.0 - (1.0 - self.side).powi(3)
+    }
+
+    /// Turns a spot in the window into a place on the picture. The window counts
+    /// in real pixels, and doesn't know about the part that's cut off.
+    fn on_picture(&self, x: i32, y: i32) -> (f32, f32) {
+        let scale = self.canvas.scale;
+        ((x + self.cut) as f32 / scale, y as f32 / scale)
+    }
+
+    /// Works out which button is at this spot, if any. The space around each block
+    /// counts too, so they're easy to hit.
     pub fn button_at(&self, x: i32, y: i32) -> Option<Button> {
-        let gap = BUTTON_STEP - BLOCK_SIZE;
-        let from_first = x as f32 / self.canvas.scale - (PADDING - gap / 2.0);
-        let from_top = y as f32 / self.canvas.scale - (BUTTONS_TOP - gap / 2.0);
-        if from_first < 0.0 || !(0.0..BUTTON_STEP).contains(&from_top) {
-            return None;
+        let (x, y) = self.on_picture(x, y);
+        let extra = (BUTTON_STEP - BLOCK_SIZE) / 2.0;
+        let reach = -extra..BLOCK_SIZE + extra;
+        for (index, button) in PANEL_BUTTONS.iter().enumerate() {
+            let (left, top) = place_of(index);
+            if reach.contains(&(x - left)) && reach.contains(&(y - top)) {
+                return Some(*button);
+            }
         }
-        let index = (from_first / BUTTON_STEP) as usize;
-        PANEL_BUTTONS.get(index).copied()
+        None
     }
 
     /// Checks whether this spot, in real pixels, is on the progress line.
     pub fn is_on_line(&self, x: i32, y: i32) -> bool {
-        let (x, y) = (x as f32 / self.canvas.scale, y as f32 / self.canvas.scale);
-        let line = PADDING..=self.canvas.width - PADDING;
-        line.contains(&x) && (y - PROGRESS_TOP).abs() <= PROGRESS_REACH
+        let (x, y) = self.on_picture(x, y);
+        (LEFT..=RIGHT).contains(&x) && (y - PROGRESS_TOP).abs() <= PROGRESS_REACH
     }
 
     /// How far along the line this is, from 0 to 1. Going past an end counts as
     /// being at that end.
     pub fn share_at(&self, x: i32) -> f32 {
-        let from_left = x as f32 / self.canvas.scale - PADDING;
-        (from_left / (self.canvas.width - PADDING * 2.0)).clamp(0.0, 1.0)
+        let (x, _) = self.on_picture(x, 0);
+        ((x - LEFT) / ROOM).clamp(0.0, 1.0)
     }
 
     fn draw_buttons(&self) -> Result<()> {
-        let mut left = PADDING;
-        for ((icon, is_on), glow) in self.buttons.iter().zip(self.glow) {
+        for (index, (icon, is_on)) in self.buttons.iter().enumerate() {
+            let (left, top) = place_of(index);
+            let (mut icon, mut is_on) = (*icon, *is_on);
+            if PANEL_BUTTONS[index] == Button::Playlists {
+                self.canvas
+                    .draw_outline(left, top, BLOCK_SIZE, BLOCK_SIZE)?;
+                if self.side_open {
+                    (icon, is_on) = (CLOSE_LIST_ICON, true);
+                }
+            }
             // One that's switched on stays fully lit.
-            let glow = if *is_on { 1.0 } else { glow };
-            draw_button(&self.canvas, icon, left, BUTTONS_TOP, glow)?;
-            left += BUTTON_STEP;
+            let glow = if is_on { 1.0 } else { self.glow[index] };
+            draw_button(&self.canvas, icon, left, top, glow)?;
         }
         Ok(())
     }
 
-    pub fn show(&self, position: POINT, solid: f32) -> Result<()> {
-        self.canvas.show(Some(position), solid)
+    /// Draws the corners and the playlists' side, which are what move when it
+    /// slides. There's only a message there for now.
+    fn draw_side(&self) -> Result<()> {
+        let start = self.cut as f32 / self.canvas.scale;
+        self.canvas.draw_corners(start, CORNER_GAP, CORNER_LENGTH)?;
+        let solid = self.eased_side();
+        if solid == 0.0 {
+            return Ok(());
+        }
+        let write = |text: &str, top, color| {
+            let color = fade(color, solid);
+            self.canvas.draw_text(text, TEXT_SIZE, PADDING, top, color)
+        };
+        write("Playlists", HEADING_TOP, MUTED)?;
+        write("Not set up yet", SETUP_TOP, TEXT)?;
+        let mut top = SETUP_TOP;
+        for line in SETUP_MESSAGE {
+            top += SETUP_LINE_HEIGHT;
+            write(line, top, MUTED)?;
+        }
+        Ok(())
+    }
+
+    /// Shows the picture with its top right corner at this spot, so the player
+    /// stays still while the playlists slide out.
+    pub fn show(&self, right: i32, top: i32, solid: f32) -> Result<()> {
+        let whole = (self.canvas.width * self.canvas.scale).round() as i32;
+        let x = right - (whole - self.cut);
+        self.canvas.show(Some(POINT { x, y: top }), solid, self.cut)
     }
 
     /// Draws a song's cover, title, artist and album. `offset` moves them
@@ -238,10 +331,9 @@ impl PanelPainter {
             return Ok(());
         };
         let canvas = &self.canvas;
-        let left = PADDING + offset;
-        let room = canvas.width - PADDING * 2.0;
-        canvas.inside(area(PADDING, 0.0, room, canvas.height), || {
-            canvas.draw_cover(&song.cover, area(left, COVER_TOP, room, room), solid)?;
+        let left = LEFT + offset;
+        canvas.inside(area(LEFT, 0.0, ROOM, canvas.height), || {
+            canvas.draw_cover(&song.cover, area(left, COVER_TOP, ROOM, ROOM), solid)?;
             let muted = fade(MUTED, solid);
             canvas.draw_prepared(&song.title, left, TITLE_TOP, fade(TEXT, solid), scroll)?;
             canvas.draw_prepared(&song.artist, left, ARTIST_TOP, muted, scroll)?;
@@ -252,24 +344,31 @@ impl PanelPainter {
     /// Draws the progress line, with the times underneath.
     fn draw_progress(&self, played: &Played) -> Result<()> {
         let canvas = &self.canvas;
-        let right = canvas.width - PADDING;
         // While you drag, show where you'd end up instead of where the song is.
         let (share, seconds) = match self.dragged {
             Some(share) => (share, (played.length as f32 * share) as i64),
             None => (played.share, played.seconds),
         };
-        canvas.draw_progress(PADDING, right, PROGRESS_TOP, share)?;
+        canvas.draw_progress(LEFT, RIGHT, PROGRESS_TOP, share)?;
         if self.on_line || self.dragged.is_some() {
             // Its middle goes at the end of the played part, on a whole pixel.
-            let middle = (PADDING + (right - PADDING) * share).round();
+            let middle = (LEFT + ROOM * share).round();
             let left = middle - (MARKER_WIDTH - 1.0) / 2.0;
             let top = PROGRESS_TOP - (MARKER_HEIGHT - 1.0) / 2.0;
             canvas.fill(area(left, top, MARKER_WIDTH, MARKER_HEIGHT), TEXT)?;
         }
         let (now, end) = (clock(seconds), clock(played.length));
-        canvas.draw_text(&now, TEXT_SIZE, PADDING, TIMES_TOP, MUTED)?;
-        canvas.draw_text_right(&end, TEXT_SIZE, right, TIMES_TOP, MUTED)
+        canvas.draw_text(&now, TEXT_SIZE, LEFT, TIMES_TOP, MUTED)?;
+        canvas.draw_text_right(&end, TEXT_SIZE, RIGHT, TIMES_TOP, MUTED)
     }
+}
+
+/// Where a button's block goes, from its number in `PANEL_BUTTONS`.
+fn place_of(index: usize) -> (f32, f32) {
+    if PANEL_BUTTONS[index] == Button::Playlists {
+        return (LEFT, LIST_BUTTON_TOP);
+    }
+    (LEFT + BUTTON_STEP * index as f32, BUTTONS_TOP)
 }
 
 /// Writes a number of seconds like a clock, so 92 becomes "1:32".

@@ -132,7 +132,7 @@ thread_local! {
 }
 
 // Sizes at 100% display scaling. They're scaled up for sharper screens.
-const WIDTH: i32 = 372;
+pub const BAR_WIDTH: i32 = 412;
 const HEIGHT: i32 = 40;
 const GAP: i32 = 8;
 
@@ -186,7 +186,7 @@ pub fn open_bar() -> Result<()> {
             WS_POPUP,
             0,
             0,
-            WIDTH,
+            BAR_WIDTH,
             HEIGHT,
             None,
             None,
@@ -267,9 +267,9 @@ fn find_spot(taskbar: HWND) -> Result<Spot> {
         GetWindowRect(find_icons(taskbar)?, &mut corner)?;
 
         Ok(Spot {
-            x: corner.left - whole.left - scale(WIDTH + GAP),
+            x: corner.left - whole.left - scale(BAR_WIDTH + GAP),
             y: (whole.bottom - whole.top - scale(HEIGHT)) / 2,
-            width: scale(WIDTH),
+            width: scale(BAR_WIDTH),
             height: scale(HEIGHT),
         })
     }
@@ -676,7 +676,9 @@ impl Bar {
             Button::Next => self.went_back = None,
             _ => {}
         }
-        self.worker.ask(button.action());
+        if let Some(action) = button.action() {
+            self.worker.ask(action);
+        }
     }
 
     /// Jumps to another part of the song. `share` is how far through, from 0 to 1.

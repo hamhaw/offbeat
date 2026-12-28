@@ -1,4 +1,4 @@
-// The buttons that control Spotify. The bar has three, and the panel all five.
+// The buttons on the bar and in the panel. All but one of them control Spotify.
 
 use windows::core::Result;
 
@@ -19,6 +19,8 @@ pub enum Button {
     PlayPause,
     Next,
     Repeat,
+    /// Slides the panel's playlists out, so it isn't for Spotify.
+    Playlists,
 }
 
 // Each icon is a list of shapes on a 12 by 12 grid, where 0, 0 is the top left.
@@ -54,16 +56,32 @@ const REPEAT_ONE_ICON: &[Shape] = &[
     &[[5.0, 4.5], [6.5, 4.5], [6.5, 8.0]],
 ];
 
+// An arrow pointing the way the panel will slide, next to a list.
+const OPEN_LIST_ICON: &[Shape] = &[
+    &[[3.5, 4.0], [1.0, 6.5], [3.5, 9.0]],
+    &[[6.0, 2.5], [11.5, 2.5]],
+    &[[6.0, 6.5], [11.5, 6.5]],
+    &[[6.0, 10.5], [11.5, 10.5]],
+];
+pub const CLOSE_LIST_ICON: &[Shape] = &[
+    &[[1.0, 4.0], [3.5, 6.5], [1.0, 9.0]],
+    &[[6.0, 2.5], [11.5, 2.5]],
+    &[[6.0, 6.5], [11.5, 6.5]],
+    &[[6.0, 10.5], [11.5, 10.5]],
+];
+
 impl Button {
-    /// What to ask Spotify for when this is pressed.
-    pub fn action(self) -> Action {
-        match self {
+    /// What to ask Spotify for when this is pressed, if anything.
+    pub fn action(self) -> Option<Action> {
+        let action = match self {
             Button::Shuffle => Action::Shuffle,
             Button::Previous => Action::Previous,
             Button::PlayPause => Action::Toggle,
             Button::Next => Action::Next,
             Button::Repeat => Action::Repeat,
-        }
+            Button::Playlists => return None,
+        };
+        Some(action)
     }
 
     pub fn icon(self, song: &NowPlaying) -> &'static [Shape] {
@@ -75,10 +93,11 @@ impl Button {
             Button::Next => NEXT_ICON,
             Button::Repeat if song.repeat == Repeat::One => REPEAT_ONE_ICON,
             Button::Repeat => REPEAT_ICON,
+            Button::Playlists => OPEN_LIST_ICON,
         }
     }
 
-    /// Whether it's switched on, and so stays lit up. Only two of them can be.
+    /// Whether Spotify has it switched on, so that it stays lit up.
     pub fn is_on(self, song: &NowPlaying) -> bool {
         match self {
             Button::Shuffle => song.shuffle,

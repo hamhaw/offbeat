@@ -173,7 +173,7 @@ impl Painter {
     /// Draws the whole bar. `song` is `None` when Spotify isn't open.
     pub fn draw(&self, song: Option<&NowPlaying>, motion: &Motion) -> Result<()> {
         self.canvas.draw(|| {
-            self.canvas.draw_corners(CORNER_GAP, CORNER_LENGTH)?;
+            self.canvas.draw_corners(0.0, CORNER_GAP, CORNER_LENGTH)?;
             match song {
                 Some(song) => self.draw_song(song, motion),
                 None => self
@@ -181,7 +181,7 @@ impl Painter {
                     .draw_text("Spotify is closed", 12.0, PADDING, 12.0, MUTED),
             }
         })?;
-        self.canvas.show(None, 1.0)
+        self.canvas.show(None, 1.0, 0)
     }
 
     fn draw_song(&self, song: &NowPlaying, motion: &Motion) -> Result<()> {

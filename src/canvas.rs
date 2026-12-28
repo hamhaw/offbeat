@@ -43,6 +43,7 @@ pub const TEXT: D2D1_COLOR_F = color(0xf2f1ee);
 pub const MUTED: D2D1_COLOR_F = color(0xa3a29f);
 // Shown in place of a missing cover.
 const PLACEHOLDER: D2D1_COLOR_F = color(0x1d1e22);
+const OUTLINE: D2D1_COLOR_F = color(0x6d6c69);
 // The part of the progress line that hasn't played yet.
 const DIVIDER: D2D1_COLOR_F = color(0x44454b);
 
@@ -183,11 +184,18 @@ impl Canvas {
 
     /// Starts a new picture, and lets `contents` fill it in.
     pub fn draw(&self, contents: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.draw_part(area(0.0, 0.0, self.width, self.height), contents)
+    }
+
+    /// Draws one part of the picture again, and leaves the rest as it was.
+    pub fn draw_part(&self, part: D2D_RECT_F, contents: impl FnOnce() -> Result<()>) -> Result<()> {
         unsafe {
             self.target.BindDC(self.memory, &self.whole)?;
             self.target.BeginDraw();
-            self.target.Clear(Some(&BACKGROUND));
-            let drawn = contents();
+            let drawn = self.inside(part, || {
+                self.target.Clear(Some(&BACKGROUND));
+                contents()
+            });
             // Always finish the picture, even if part of it failed.
             self.target.EndDraw(None, None)?;
             drawn
@@ -195,10 +203,12 @@ impl Canvas {
     }
 
     /// Hands the finished picture to Windows. `position` can move the window too,
-    /// and `solid` fades it, from 0 (invisible) to 1.
-    pub fn show(&self, position: Option<POINT>, solid: f32) -> Result<()> {
+    /// and `solid` fades it, from 0 (invisible) to 1. `cut` leaves out that many
+    /// pixels on the left, which makes the window narrower.
+    pub fn show(&self, position: Option<POINT>, solid: f32, cut: i32) -> Result<()> {
+        let start = POINT { x: cut, y: 0 };
         let size = SIZE {
-            cx: self.whole.right,
+            cx: self.whole.right - cut,
             cy: self.whole.bottom,
         };
         let blend = BLENDFUNCTION {
@@ -214,7 +224,7 @@ impl Canvas {
                 position.as_ref().map(|position| position as *const POINT),
                 Some(&size),
                 Some(self.memory),
-                Some(&POINT::default()),
+                Some(&start),
                 COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
@@ -243,14 +253,27 @@ impl Canvas {
         Ok(())
     }
 
-    /// Draws a small bracket in each corner, `gap` away from the edges.
-    pub fn draw_corners(&self, gap: f32, length: f32) -> Result<()> {
+    /// Draws a thin line around the inside of a rectangle.
+    pub fn draw_outline(&self, left: f32, top: f32, width: f32, height: f32) -> Result<()> {
+        for y in [top, top + height - 1.0] {
+            self.fill(area(left, y, width, 1.0), OUTLINE)?;
+        }
+        for x in [left, left + width - 1.0] {
+            self.fill(area(x, top, 1.0, height), OUTLINE)?;
+        }
+        Ok(())
+    }
+
+    /// Draws a small bracket in each corner, `gap` away from the edges. `start` is
+    /// where the left edge is, which is 0 unless part of the picture is cut off.
+    pub fn draw_corners(&self, start: f32, gap: f32, length: f32) -> Result<()> {
+        let left = start + gap;
         let (right, bottom) = (self.width - gap, self.height - gap);
         for y in [gap, bottom - 1.0] {
-            self.fill(area(gap, y, length, 1.0), TEXT)?;
+            self.fill(area(left, y, length, 1.0), TEXT)?;
             self.fill(area(right - length, y, length, 1.0), TEXT)?;
         }
-        for x in [gap, right - 1.0] {
+        for x in [left, right - 1.0] {
             self.fill(area(x, gap, 1.0, length), TEXT)?;
             self.fill(area(x, bottom - length, 1.0, length), TEXT)?;
         }

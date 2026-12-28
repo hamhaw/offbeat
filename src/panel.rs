@@ -31,7 +31,7 @@ use crate::app::report;
 use crate::buttons::{Button, FADE_SECONDS, fade_buttons};
 use crate::media::NowPlaying;
 use crate::paint::Motion;
-use crate::panel_paint::{PANEL_BUTTONS, PanelPainter};
+use crate::panel_paint::{PANEL_BUTTONS, PANEL_HEIGHT, PANEL_WIDTH, PanelPainter};
 use crate::window::{
     FADE_TIMER_MS, PANEL_CHANGED, PANEL_DRAGGED, PANEL_PRESSED, WM_MOUSELEAVE, ask_about_leaving,
     mouse_x,
@@ -44,16 +44,15 @@ const LOST_FOCUS: u32 = WM_APP + 1;
 // Our number for the timer that fades the buttons.
 const FADE_TIMER: usize = 1;
 
-// Sizes at 100% display scaling, like the bar's.
-const WIDTH: i32 = 232;
-const HEIGHT: i32 = 396;
-/// The space between the panel and the taskbar.
+/// The space between the panel and the taskbar, at 100% display scaling.
 const GAP: i32 = 8;
 
 /// How long the panel takes to open or close.
 const OPEN_SECONDS: f32 = 0.16;
 /// How far it rises while it opens.
 const RISE: f32 = 12.0;
+/// How long the playlists take to slide out or back in.
+const SIDE_SECONDS: f32 = 0.22;
 
 /// What the panel remembers while it's open.
 struct Panel {
@@ -178,8 +177,8 @@ impl Panel {
                 WS_POPUP,
                 0,
                 0,
-                scale(WIDTH),
-                scale(HEIGHT),
+                scale(PANEL_WIDTH),
+                scale(PANEL_HEIGHT),
                 None,
                 None,
                 Some(instance),
@@ -240,19 +239,26 @@ impl Panel {
         self.next_frame()
     }
 
-    /// Opens or closes a little further, once each time the screen refreshes.
+    /// Moves everything a little further, once each time the screen refreshes.
     fn next_frame(&mut self) -> Result<()> {
         self.is_animating = false;
-        let step = self.last_frame.elapsed().as_secs_f32() / OPEN_SECONDS;
+        let seconds = self.last_frame.elapsed().as_secs_f32();
         self.last_frame = Instant::now();
-        self.shown = if self.is_closing {
-            (self.shown - step).max(0.0)
-        } else {
-            (self.shown + step).min(1.0)
-        };
-        self.show()?;
 
-        if self.shown == 1.0 && !self.is_closing {
+        let shown = step_towards(self.shown, !self.is_closing, seconds / OPEN_SECONDS);
+        let side_open = self.painter.side_open;
+        let side = step_towards(self.painter.side, side_open, seconds / SIDE_SECONDS);
+        let side_moved = side != self.painter.side;
+        if side_moved {
+            self.painter.slide_to(side)?;
+        }
+        if side_moved || shown != self.shown {
+            self.shown = shown;
+            self.show()?;
+        }
+
+        let side_done = side == if side_open { 1.0 } else { 0.0 };
+        if shown == 1.0 && !self.is_closing && side_done {
             return Ok(());
         }
         unsafe {
@@ -278,11 +284,8 @@ impl Panel {
         // Start quickly and slow down towards the end, like the bar's slide.
         let eased = 1.0 - (1.0 - self.shown).powi(3);
         let below = (RISE * scale * (1.0 - eased)).round() as i32;
-        let position = POINT {
-            x: bar.right - scaled(WIDTH),
-            y: taskbar.top - scaled(GAP + HEIGHT) + below,
-        };
-        self.painter.show(position, eased)
+        let top = taskbar.top - scaled(GAP + PANEL_HEIGHT) + below;
+        self.painter.show(bar.right, top, eased)
     }
 
     /// Remembers which button the mouse is on, and starts a fade if that changed.
@@ -384,10 +387,21 @@ impl Panel {
         self.tell_bar(PANEL_DRAGGED, share.to_bits() as usize)
     }
 
-    /// Tells the bar if a button was pressed, as it's the one that can talk to
-    /// Spotify.
-    fn click(&self, x: i32, y: i32) -> Result<()> {
+    /// Slides the playlists out, or back in if they're already out.
+    fn toggle_side(&mut self) -> Result<()> {
+        self.painter.side_open = !self.painter.side_open;
+        // The button looks different now.
+        self.tell_bar(PANEL_CHANGED, 0)?;
+        self.animate()
+    }
+
+    /// Does what the button at this spot is for. If it's for Spotify, that means
+    /// telling the bar, as that's what can talk to it.
+    fn click(&mut self, x: i32, y: i32) -> Result<()> {
         let pressed = self.painter.button_at(x, y);
+        if pressed == Some(Button::Playlists) {
+            return self.toggle_side();
+        }
         let index = PANEL_BUTTONS
             .iter()
             .position(|button| Some(*button) == pressed);
@@ -438,6 +452,15 @@ impl Panel {
                 && GetCursorPos(&mut mouse).is_ok()
                 && WindowFromPoint(mouse) == self.bar
         }
+    }
+}
+
+/// Moves `now` one step closer to 1 if `forwards`, or to 0 if not.
+fn step_towards(now: f32, forwards: bool, step: f32) -> f32 {
+    if forwards {
+        (now + step).min(1.0)
+    } else {
+        (now - step).max(0.0)
     }
 }
 
