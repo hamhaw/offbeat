@@ -33,6 +33,7 @@ enum Action {
     Next,
     Previous,
     Repeat,
+    Shuffle,
 }
 
 fn main() {
@@ -47,6 +48,7 @@ fn main() {
         "next" => send(Action::Next),
         "previous" => send(Action::Previous),
         "repeat" => send(Action::Repeat),
+        "shuffle" =>send(Action::Shuffle),
         // `_` matches anything not listed above.
         _ => {
             println!("I don't know the command: {command}");
@@ -101,6 +103,12 @@ fn send(action: Action) -> Result<()> {
                 _ => (RepeatMode::None, "Repeat is off."),
             };
             (session.TryChangeAutoRepeatModeAsync(new_mode)?, message)
+        }
+        Action::Shuffle => {
+            let is_on = session.GetPlaybackInfo()?.IsShuffleActive()?.Value()?;
+            let turn_on = !is_on ;
+            let message = if turn_on {"Shuffle is on"} else {"Shuffle is off"};
+            (session.TryChangeShuffleActiveAsync(turn_on)?, message)
         }
     };
 
