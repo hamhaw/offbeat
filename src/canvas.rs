@@ -13,7 +13,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
     ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory,
 };
@@ -477,10 +478,15 @@ impl Canvas {
         let spacing = PARAGRAPH_SIZE * LETTER_SPACING;
         let text = text.to_uppercase();
         let layout = self.place_letters(&text, &format, PARAGRAPH_SIZE, room, spacing)?;
-        unsafe { layout.SetMaxHeight(LINE_HEIGHT)? };
+        let mut measured = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            layout.GetMetrics(&mut measured)?;
+            layout.SetMaxHeight(LINE_HEIGHT)?;
+        }
         Ok(Paragraph {
             layout,
-            width: room,
+            // Counts a space at the end too, so the typing marker moves past it.
+            width: measured.widthIncludingTrailingWhitespace,
             height: LINE_HEIGHT,
         })
     }
@@ -533,8 +539,12 @@ impl Canvas {
         unsafe {
             let brush = self.target.CreateSolidColorBrush(&color, None)?;
             let position = Vector2 { x, y };
-            self.target
-                .DrawTextLayout(position, layout, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            self.target.DrawTextLayout(
+                position,
+                layout,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
         }
         Ok(())
     }

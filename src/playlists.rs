@@ -18,14 +18,17 @@ use crate::setup;
 use crate::window::{ACCOUNT_NEWS, notifier};
 
 // Sizes at 100% display scaling.
-pub const LIST_TOP: f32 = 52.0;
-pub const LIST_HEIGHT: f32 = 324.0;
+pub const LIST_TOP: f32 = 88.0;
+pub const LIST_HEIGHT: f32 = 288.0;
 pub const ROW_HEIGHT: f32 = 24.0;
 
 /// How far one notch of the mouse wheel goes.
 const NOTCH: f32 = ROW_HEIGHT * 3.0;
 /// How quickly scrolling catches up. Higher is quicker.
 const SCROLL_SPEED: f32 = 25.0;
+
+/// The most letters you can type in the filter.
+const LONGEST_FILTER: usize = 60;
 
 /// A playlist's small cover.
 #[derive(Clone)]
@@ -56,6 +59,9 @@ enum News {
 struct List {
     playlists: Vec<Playlist>,
     covers: Vec<Cover>,
+    // What you've typed, and the numbers of the playlists that match it.
+    filter: String,
+    matches: Vec<usize>,
     // The letterboxes to and from the thread that fetches covers.
     wanted: Option<Sender<Wanted>>,
     outbox: Option<Sender<News>>,
@@ -106,6 +112,7 @@ pub fn fill(playlists: Vec<Playlist>, bar: HWND) {
     LIST.with_borrow_mut(|list| {
         *list = List {
             covers: vec![Cover::NotAsked; playlists.len()],
+            matches: (0..playlists.len()).collect(),
             playlists,
             wanted: Some(wanted),
             outbox: Some(outbox),
@@ -148,8 +155,8 @@ pub fn rows() -> Vec<Row> {
     LIST.with_borrow(|list| {
         let first = (list.scroll / ROW_HEIGHT) as usize;
         let mut rows = Vec::new();
-        for index in first..list.playlists.len() {
-            let top = LIST_TOP + index as f32 * ROW_HEIGHT - list.scroll;
+        for (place, &index) in list.matches.iter().enumerate().skip(first) {
+            let top = LIST_TOP + place as f32 * ROW_HEIGHT - list.scroll;
             if top >= LIST_TOP + LIST_HEIGHT {
                 break;
             }
@@ -164,14 +171,14 @@ pub fn rows() -> Vec<Row> {
     })
 }
 
-/// Which row is this far down the panel, if any.
+/// Which playlist is this far down the panel, if any.
 pub fn row_at(y: f32) -> Option<usize> {
     if !(LIST_TOP..LIST_TOP + LIST_HEIGHT).contains(&y) {
         return None;
     }
     LIST.with_borrow(|list| {
-        let index = ((y - LIST_TOP + list.scroll) / ROW_HEIGHT) as usize;
-        (index < list.playlists.len()).then_some(index)
+        let place = ((y - LIST_TOP + list.scroll) / ROW_HEIGHT) as usize;
+        list.matches.get(place).copied()
     })
 }
 
@@ -191,14 +198,89 @@ pub fn scrollbar() -> Option<(f32, f32)> {
 
 /// A playlist's name, or "No name" if there's nothing to see in it.
 pub fn name(index: usize) -> String {
-    LIST.with_borrow(|list| {
-        let name = list.playlists[index].name.trim();
-        if name.chars().all(is_blank) {
-            "No name".to_string()
-        } else {
-            name.to_string()
+    LIST.with_borrow(|list| shown_name(&list.playlists[index]).to_string())
+}
+
+fn shown_name(playlist: &Playlist) -> &str {
+    let name = playlist.name.trim();
+    if name.chars().all(is_blank) {
+        "No name"
+    } else {
+        name
+    }
+}
+
+/// What you've typed to filter the list.
+pub fn filter() -> String {
+    LIST.with_borrow(|list| list.filter.clone())
+}
+
+/// Whether the filter leaves nothing to show.
+pub fn has_no_matches() -> bool {
+    LIST.with_borrow(|list| list.matches.is_empty())
+}
+
+/// Adds a letter to the filter.
+pub fn type_letter(letter: char) {
+    LIST.with_borrow_mut(|list| {
+        // A space at the start wouldn't show, and does nothing useful.
+        let is_useless = list.filter.is_empty() && letter.is_whitespace();
+        if !is_useless && list.filter.chars().count() < LONGEST_FILTER {
+            list.filter.push(letter);
+            list.find_matches();
         }
+    });
+}
+
+/// Removes the last letter from the filter.
+pub fn delete_letter() {
+    LIST.with_borrow_mut(|list| {
+        if list.filter.pop().is_some() {
+            list.find_matches();
+        }
+    });
+}
+
+/// Empties the filter. Says whether there was anything in it.
+pub fn clear_filter() -> bool {
+    LIST.with_borrow_mut(|list| {
+        if list.filter.is_empty() {
+            return false;
+        }
+        list.filter.clear();
+        list.find_matches();
+        true
     })
+}
+
+/// Selects the next row, or the one before, and scrolls to it if needed.
+pub fn select_next(forwards: bool) {
+    LIST.with_borrow_mut(|list| {
+        let Some(last) = list.matches.len().checked_sub(1) else {
+            return;
+        };
+        let now = list
+            .matches
+            .iter()
+            .position(|index| list.selected == Some(*index));
+        let place = match now {
+            None => 0,
+            Some(place) if forwards => (place + 1).min(last),
+            Some(place) => place.saturating_sub(1),
+        };
+        list.selected = Some(list.matches[place]);
+        list.clicked = None;
+        list.version += 1;
+        // Move as little as possible to bring the whole row into sight.
+        let top = place as f32 * ROW_HEIGHT;
+        let lowest = (top + ROW_HEIGHT - LIST_HEIGHT).max(0.0);
+        list.target = list.target.clamp(lowest, top.max(lowest));
+    });
+}
+
+/// The selected playlist, if it's one that the filter shows.
+pub fn selected() -> Option<usize> {
+    LIST.with_borrow(|list| list.selected.filter(|index| list.matches.contains(index)))
 }
 
 /// A playlist's cover, if it's here. Asks for it if nobody has yet.
@@ -355,9 +437,29 @@ impl List {
         self.target = place;
         has_moved
     }
+    /// Works out which playlists to show, after the filter has changed.
+    fn find_matches(&mut self) {
+        let wanted = self.filter.trim_end().to_lowercase();
+        self.matches.clear();
+        for (index, playlist) in self.playlists.iter().enumerate() {
+            if shown_name(playlist).to_lowercase().contains(&wanted) {
+                self.matches.push(index);
+            }
+        }
+        // Select the first one, so that Enter plays it.
+        self.selected = if wanted.is_empty() {
+            None
+        } else {
+            self.matches.first().copied()
+        };
+        self.clicked = None;
+        self.version += 1;
+        self.jump(0.0);
+    }
+
     /// How far down it can scroll.
     fn furthest(&self) -> f32 {
-        (self.playlists.len() as f32 * ROW_HEIGHT - LIST_HEIGHT).max(0.0)
+        (self.matches.len() as f32 * ROW_HEIGHT - LIST_HEIGHT).max(0.0)
     }
 }
 
@@ -389,6 +491,48 @@ mod tests {
         fill_with(&["Gym", "\u{2800}", "", "🌊🌊"]);
         let names: Vec<String> = (0..4).map(name).collect();
         assert_eq!(names, ["Gym", "No name", "No name", "🌊🌊"]);
+    }
+
+    #[test]
+    fn typing_filters_the_list() {
+        fill_with(&["Gym", "Good Times", "\u{2800}", "Été", "🌊 waves", "good"]);
+        let shown = || -> Vec<usize> { rows().iter().map(|row| row.index).collect() };
+        let search = |text: &str| {
+            clear_filter();
+            text.chars().for_each(type_letter);
+            shown()
+        };
+        assert_eq!(search("GOOD"), [1, 5]);
+        assert_eq!(selected(), Some(1));
+        assert_eq!(row_at(LIST_TOP + ROW_HEIGHT * 1.5), Some(5));
+        assert_eq!(search("good t"), [1]);
+        delete_letter();
+        assert_eq!(shown(), [1, 5]); // the space at the end doesn't matter
+        assert_eq!(search("no name"), [2]);
+        assert_eq!(search("éTÉ"), [3]);
+        assert_eq!(search("🌊"), [4]);
+        assert_eq!(search("nothing like this"), []);
+        assert!(has_no_matches() && selected().is_none());
+        select_next(true);
+        assert!(clear_filter() && !clear_filter());
+        assert_eq!(shown(), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(selected(), None);
+    }
+
+    #[test]
+    fn arrow_keys_stay_in_sight() {
+        fill_with(&["Song"; 84]);
+        for _ in 0..100 {
+            select_next(true);
+        }
+        while scroll_step(0.003) {}
+        assert_eq!(selected(), Some(83));
+        assert_eq!(rows().last().map(|row| row.index), Some(83));
+        for _ in 0..100 {
+            select_next(false);
+        }
+        while scroll_step(0.003) {}
+        assert_eq!((selected(), rows()[0].index), (Some(0), 0));
     }
 
     #[test]

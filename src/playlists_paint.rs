@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::ops::Range;
 
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::core::Result;
@@ -19,6 +20,12 @@ use crate::playlists::{self, LIST_HEIGHT, LIST_TOP, ROW_HEIGHT, Row};
 const LEFT: f32 = 16.0;
 const ROOM: f32 = 168.0;
 const HEADING_TOP: f32 = 21.0;
+const FILTER_TOP: f32 = 57.0;
+const FILTER_LINE_TOP: f32 = 79.0;
+/// Where you can click it, which is a little more than what you see.
+const FILTER_BOX: Range<f32> = 50.0..84.0;
+/// How many letters of the filter fit. For a longer one, we show its end.
+const FILTER_LETTERS: usize = 21;
 const COVER_SIZE: f32 = 18.0;
 const COVER_LEFT: f32 = LEFT + 4.0;
 const NAME_LEFT: f32 = COVER_LEFT + COVER_SIZE + 7.0;
@@ -54,6 +61,14 @@ pub struct Pointed {
 #[derive(Default)]
 pub struct ListPainter {
     heading: Option<Paragraph>,
+    // What you've typed, or what shows when you haven't.
+    filter: Option<Paragraph>,
+    is_filtered: bool,
+    /// Whether you've clicked the filter's box, so that typing goes there.
+    pub is_typing: bool,
+    /// Whether the mouse is on that box.
+    pub is_filter_lit: bool,
+    no_matches: Option<Paragraph>,
     names: HashMap<usize, Paragraph>,
     covers: HashMap<usize, ID2D1Bitmap>,
     message: Option<Paragraph>,
@@ -79,6 +94,7 @@ impl ListPainter {
         }
         if self.version != playlists::version() {
             self.version = playlists::version();
+            self.prepare_filter(canvas)?;
             let message = playlists::message();
             self.message = None;
             if !message.is_empty() {
@@ -98,6 +114,57 @@ impl ListPainter {
             }
         }
         Ok(())
+    }
+
+    fn prepare_filter(&mut self, canvas: &Canvas) -> Result<()> {
+        let typed = playlists::filter();
+        self.is_filtered = !typed.is_empty();
+        self.filter = Some(if self.is_filtered {
+            let hidden = typed.chars().count().saturating_sub(FILTER_LETTERS);
+            let end: String = typed.chars().skip(hidden).collect();
+            canvas.prepare_row(&end, ROOM)?
+        } else {
+            canvas.prepare_row("Click to filter", ROOM)?
+        });
+        self.no_matches = None;
+        if playlists::has_no_matches() {
+            self.no_matches = Some(canvas.prepare_row("No matches", ROOM)?);
+        }
+        Ok(())
+    }
+
+    fn draw_filter(&self, canvas: &Canvas, solid: f32) -> Result<()> {
+        let Some(filter) = &self.filter else {
+            return Ok(());
+        };
+        let color = if self.is_filtered { TEXT } else { MUTED };
+        let line_color = if self.is_typing || self.is_filter_lit {
+            TEXT
+        } else {
+            OUTLINE
+        };
+        // Once you've clicked, "Click to filter" makes way for what you type.
+        if self.is_filtered || !self.is_typing {
+            canvas.draw_paragraph(filter, LEFT, FILTER_TOP, fade(color, solid))?;
+        }
+        let line = area(LEFT, FILTER_LINE_TOP, ROOM, 1.0);
+        canvas.fill(line, fade(line_color, solid))?;
+        if self.is_typing {
+            // The marker that shows where your next letter goes.
+            let width = if self.is_filtered { filter.width } else { 0.0 };
+            let left = (LEFT + width).round().min(LEFT + ROOM - 1.0);
+            let marker = area(left, FILTER_TOP + 3.0, 1.0, LINE_HEIGHT - 6.0);
+            canvas.fill(marker, fade(TEXT, solid))?;
+        }
+        if let Some(text) = &self.no_matches {
+            canvas.draw_paragraph(text, LEFT, LIST_TOP + 3.0, fade(MUTED, solid))?;
+        }
+        Ok(())
+    }
+
+    /// Whether this spot is on the filter's box.
+    pub fn is_on_filter(x: f32, y: f32) -> bool {
+        (LEFT..LEFT + ROOM).contains(&x) && FILTER_BOX.contains(&y)
     }
 
     /// Whether this spot is anywhere on the list, including its scrollbar.
@@ -133,6 +200,7 @@ impl ListPainter {
         if let Some(heading) = &self.heading {
             canvas.draw_paragraph(heading, LEFT, HEADING_TOP, fade(MUTED, solid))?;
         }
+        self.draw_filter(canvas, solid)?;
         let list = area(LEFT, LIST_TOP, ROOM, LIST_HEIGHT);
         canvas.inside(list, || {
             for row in playlists::rows() {

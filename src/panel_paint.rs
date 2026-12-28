@@ -286,6 +286,12 @@ impl PanelPainter {
         (is_showing && ListPainter::is_on_list(x, y)).then_some((x, y))
     }
 
+    /// Checks whether this spot is on the box for filtering the list.
+    pub fn is_on_filter(&self, x: i32, y: i32) -> bool {
+        let (x, y) = self.on_picture(x, y);
+        self.side == 1.0 && setup::shows_list() && ListPainter::is_on_filter(x, y)
+    }
+
     /// Checks whether this spot is on the list's scrollbar.
     pub fn is_on_bar(&self, x: i32, y: i32) -> bool {
         self.on_list(x, y)

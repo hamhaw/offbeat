@@ -18,7 +18,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetMessageW, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, MSG, PM_QS_INPUT, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TrackPopupMenu,
-    WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    TranslateMessage, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -83,6 +84,8 @@ pub fn run() -> Result<()> {
         // it to `handle_message`. This ends when you choose Quit.
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            // Turns key presses into letters, whatever your keyboard layout is.
+            let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
     }
@@ -105,6 +108,7 @@ pub fn handle_waiting_input() {
                 PostQuitMessage(0); // leave it for the main loop
                 return;
             }
+            let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
     }

@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_ESCAPE, VK_LBUTTON,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_UP,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
@@ -23,9 +23,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, IDC_ARROW, KillTimer, LoadCursorW, PostMessageW, RI_MOUSE_LEFT_BUTTON_DOWN,
     RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, RegisterClassW, SW_SHOWNOACTIVATE,
     SetForegroundWindow, SetTimer, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED,
-    WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
+    WM_CHAR, WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -46,6 +46,11 @@ use crate::window::{
 // Messages the panel sends to itself.
 const NEXT_FRAME: u32 = WM_APP;
 const LOST_FOCUS: u32 = WM_APP + 1;
+
+// What Windows sends as a "letter" for these keys.
+const BACKSPACE: u16 = 8;
+const ENTER: u16 = 13;
+const CTRL_BACKSPACE: u16 = 127;
 
 // Our number for the timer that fades the buttons.
 const FADE_TIMER: usize = 1;
@@ -98,6 +103,8 @@ struct Panel {
     glide: Option<Glide>,
     // Whether this click only stopped a glide, so it shouldn't do anything else.
     skip_click: bool,
+    // The first half of an emoji. Windows sends those in two parts.
+    half_letter: Option<u16>,
 }
 
 thread_local! {
@@ -119,6 +126,8 @@ pub fn toggle(bar: HWND, taskbar: HWND, last_used: HWND, song: Option<&NowPlayin
         // `insert` puts the new panel in its place, and lets us carry on with it.
         let panel = panel.insert(Panel::new(bar, taskbar, last_used)?);
         report(panel.painter.set_song(song));
+        // Start with the whole list each time.
+        playlists::clear_filter();
         let was_open = settings::remembers_playlists() && settings::were_playlists_open();
         if setup::is_connected() && (was_open || song.is_none()) {
             // With nothing playing, the playlists are what you're most likely to
@@ -234,6 +243,7 @@ impl Panel {
                 grip: None,
                 glide: None,
                 skip_click: false,
+                half_letter: None,
             })
         }
     }
@@ -364,6 +374,7 @@ impl Panel {
         if self.glide.is_some() {
             return Ok(()); // `glide_step` follows the mouse by itself
         }
+        self.point_at_filter(self.painter.is_on_filter(x, y))?;
         self.point_at_bar(self.painter.is_on_bar(x, y))?;
         self.point_at_line(self.painter.is_on_line(x, y))?;
         self.point_at_setup(self.painter.press_at(x, y))?;
@@ -372,6 +383,7 @@ impl Panel {
     }
 
     fn mouse_left(&mut self) -> Result<()> {
+        self.point_at_filter(false)?;
         self.point_at_bar(false)?;
         self.point_at_line(false)?;
         self.point_at_setup(None)?;
@@ -410,6 +422,28 @@ impl Panel {
             self.redraw_list()?;
         }
         self.animate()
+    }
+
+    /// Lights up the filter's box when the mouse is on it.
+    fn point_at_filter(&mut self, on_filter: bool) -> Result<()> {
+        if on_filter == self.painter.list.is_filter_lit {
+            return Ok(());
+        }
+        self.painter.list.is_filter_lit = on_filter;
+        if on_filter {
+            ask_about_leaving(self.window)?;
+        }
+        self.redraw_list()
+    }
+
+    /// Starts or stops sending what you type to the filter.
+    fn set_typing(&mut self, is_typing: bool) -> Result<()> {
+        if is_typing == self.painter.list.is_typing {
+            return Ok(());
+        }
+        self.painter.list.is_typing = is_typing;
+        self.half_letter = None;
+        self.redraw_list()
     }
 
     /// Lights up the scrollbar when the mouse is on it.
@@ -549,6 +583,8 @@ impl Panel {
         if self.skip_click {
             return self.stop_glide();
         }
+        // Clicking the filter's box starts typing, and anywhere else stops it.
+        self.set_typing(self.painter.is_on_filter(x, y))?;
         let on_bar = self.painter.is_on_bar(x, y);
         if !on_bar && !self.painter.is_on_line(x, y) {
             return Ok(());
@@ -583,7 +619,8 @@ impl Panel {
         self.tell_bar(PANEL_CHANGED, 0)
     }
 
-    /// Escape stops a drag or glide if there is one, and closes the panel if not.
+    /// Escape stops a drag or glide if there is one, then empties the filter, and
+    /// closes the panel if there was nothing else to do.
     fn escape(&mut self) -> Result<()> {
         if self.glide.is_some() {
             return self.stop_glide();
@@ -591,7 +628,57 @@ impl Panel {
         if self.painter.dragged.is_some() || self.grip.is_some() {
             return self.cancel_drag();
         }
+        let was_typing = self.painter.list.is_typing;
+        if playlists::clear_filter() || was_typing {
+            self.painter.list.is_typing = false;
+            return self.redraw_list();
+        }
         self.close()
+    }
+
+    /// Whether the keyboard is for the filter right now.
+    fn can_type(&self) -> bool {
+        self.painter.list.is_typing && setup::shows_list() && !self.is_closing
+    }
+
+    /// Filters the list by what you type, and plays the selected one on Enter.
+    fn type_letter(&mut self, code: u16) -> Result<()> {
+        if !self.can_type() {
+            return Ok(());
+        }
+        self.stop_glide()?;
+        match code {
+            BACKSPACE => playlists::delete_letter(),
+            CTRL_BACKSPACE => {
+                playlists::clear_filter();
+            }
+            ENTER => {
+                if let Some(index) = playlists::selected() {
+                    playlists::play(index, self.bar);
+                }
+            }
+            _ => {
+                // Most letters come in one part, and emoji in two.
+                let parts = [self.half_letter.take(), Some(code)];
+                match char::decode_utf16(parts.into_iter().flatten()).last() {
+                    Some(Ok(letter)) if !letter.is_control() => playlists::type_letter(letter),
+                    Some(Err(_)) => self.half_letter = Some(code),
+                    _ => return Ok(()),
+                }
+            }
+        }
+        self.redraw_list()
+    }
+
+    /// Moves the selection with the up and down arrows.
+    fn press_arrow(&mut self, down: bool) -> Result<()> {
+        if !self.can_type() {
+            return Ok(());
+        }
+        self.stop_glide()?;
+        playlists::select_next(down);
+        self.redraw_list()?;
+        self.animate()
     }
 
     fn mouse_up(&mut self, x: i32, y: i32) -> Result<()> {
@@ -621,6 +708,8 @@ impl Panel {
         self.painter.side_open = !self.painter.side_open;
         if self.painter.side_open {
             setup::opened(self.bar);
+        } else {
+            playlists::clear_filter();
         }
         report(settings::save_playlists_open(self.painter.side_open));
         // The button looks different now.
@@ -871,6 +960,15 @@ extern "system" fn handle_message(
             WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
                 with_panel(Panel::escape);
                 let _ = ReleaseCapture();
+                LRESULT(0)
+            }
+            WM_KEYDOWN if wparam.0 == VK_UP.0 as usize || wparam.0 == VK_DOWN.0 as usize => {
+                let is_down = wparam.0 == VK_DOWN.0 as usize;
+                with_panel(|panel| panel.press_arrow(is_down));
+                LRESULT(0)
+            }
+            WM_CHAR => {
+                with_panel(|panel| panel.type_letter(wparam.0 as u16));
                 LRESULT(0)
             }
             // Let Windows deal with everything else in its usual way.
