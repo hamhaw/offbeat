@@ -9,21 +9,19 @@ use std::cell::RefCell;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
-};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
-    GWL_STYLE, GetForegroundWindow, GetMessageW, GetWindowRect, HWND_TOP, IDC_ARROW, LoadCursorW,
-    MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SetForegroundWindow, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WM_APP, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GWL_STYLE,
+    GetForegroundWindow, GetWindowRect, HWND_TOP, IDC_ARROW, LoadCursorW, MA_NOACTIVATE,
+    PostMessageW, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetForegroundWindow,
+    SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSW, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result, w};
 
+use crate::app::{MENU_WANTED, report};
 use crate::media::{
     Action, NowPlaying, Session, SessionManager, find_spotify, get_now_playing, on_apps_change,
     on_song_change, send,
@@ -42,6 +40,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 struct Bar {
     window: HWND,
     taskbar: HWND,
+    // The hidden window from app.rs, which opens the menu.
+    app: HWND,
     painter: Painter,
     song: Option<NowPlaying>,
     session: Option<Session>,
@@ -64,12 +64,9 @@ const WIDTH: i32 = 340;
 const HEIGHT: i32 = 40;
 const GAP: i32 = 8;
 
-/// Shows the bar until it's closed. Right-click the bar to close it.
-pub fn show_bar() -> Result<()> {
+/// Puts the bar on the taskbar. `app` is the hidden window from app.rs.
+pub fn open_bar(app: HWND) -> Result<()> {
     unsafe {
-        // Without this, Windows would stretch the bar and make it blurry.
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
-
         // Describe our kind of window, and say who handles its messages.
         let instance = GetModuleHandleW(PCWSTR::null())?.into();
         let class = WNDCLASSW {
@@ -100,7 +97,19 @@ pub fn show_bar() -> Result<()> {
             None,
         )?;
 
-        // Make the bar part of the taskbar, so it goes wherever the taskbar
+        let attached = attach(window, taskbar, app);
+        if attached.is_err() {
+            // Don't leave a half-finished bar behind.
+            let _ = DestroyWindow(window);
+        }
+        attached
+    }
+}
+
+/// Makes the window part of the taskbar, and fills it in.
+fn attach(window: HWND, taskbar: HWND, app: HWND) -> Result<()> {
+    unsafe {
+        // Being part of the taskbar means the bar goes wherever the taskbar
         // goes, and is covered by anything that covers it.
         SetWindowLongPtrW(window, GWL_STYLE, WS_CHILD.0 as isize);
         SetParent(window, Some(taskbar))?;
@@ -109,6 +118,7 @@ pub fn show_bar() -> Result<()> {
         let mut bar = Bar {
             window,
             taskbar,
+            app,
             painter: Painter::new(window)?,
             song: None,
             session: None,
@@ -120,17 +130,17 @@ pub fn show_bar() -> Result<()> {
         bar.paint()?;
         BAR.set(Some(bar));
         let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
-
-        // Sleep until Windows has a message for us, such as a click, then pass
-        // it to `handle_message`. This ends when the bar is closed.
-        let mut message = MSG::default();
-        while GetMessageW(&mut message, None, 0, 0).0 > 0 {
-            DispatchMessageW(&message);
-        }
     }
     Ok(())
 }
 
+/// Takes the bar off the taskbar, if it's there.
+pub fn close_bar() {
+    if let Some(bar) = BAR.take() {
+        // This fails if the taskbar already took the bar with it. That's fine.
+        let _ = unsafe { DestroyWindow(bar.window) };
+    }
+}
 /// Puts the bar just left of the clock and the small icons beside it.
 fn place(window: HWND, taskbar: HWND) -> Result<()> {
     unsafe {
@@ -253,13 +263,11 @@ fn notifier(window: HWND, message: u32) -> impl Fn() + Clone + Send + Sync + 'st
     }
 }
 
-/// Runs `action` on the bar, and prints the error if it fails.
+/// Runs `action` on the bar, if it's open.
 fn with_bar(action: impl FnOnce(&mut Bar) -> Result<()>) {
     BAR.with_borrow_mut(|bar| {
-        if let Some(bar) = bar
-            && let Err(error) = action(bar)
-        {
-            eprintln!("Windows returned an error: {error}");
+        if let Some(bar) = bar {
+            report(action(bar));
         }
     });
 }
@@ -311,13 +319,11 @@ extern "system" fn handle_message(
             // Don't make the bar or the taskbar the active window when clicked.
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_RBUTTONUP => {
-                let _ = DestroyWindow(window);
-                LRESULT(0)
-            }
-            WM_DESTROY => {
-                // Let go of everything before the program ends.
-                BAR.set(None);
-                PostQuitMessage(0);
+                // Ask for the same menu as the icon by the clock.
+                with_bar(|bar| {
+                    let event = LPARAM(WM_RBUTTONUP as isize);
+                    PostMessageW(Some(bar.app), MENU_WANTED, WPARAM(0), event)
+                });
                 LRESULT(0)
             }
             // Let Windows deal with everything else in its usual way.

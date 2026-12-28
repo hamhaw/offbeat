@@ -1,0 +1,195 @@
+// Keeps the app running: the small icon by the clock, its menu, and quitting.
+//
+// The bar is part of the taskbar, so it disappears if the taskbar restarts.
+// That's why there's a second window here, which is never shown. It stays for as
+// long as the app is open, and puts the bar and icon back when they're needed.
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN,
+    TPM_RETURNCMD, TrackPopupMenu, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
+};
+use windows::core::{PCWSTR, Result, w};
+
+use crate::startup;
+use crate::window::{close_bar, open_bar};
+
+/// Our own message for "the icon or the bar was clicked, so open the menu".
+pub const MENU_WANTED: u32 = WM_APP + 2;
+
+const CLASS: PCWSTR = w!("SpotifyDashApp");
+static ICON: &[u8] = include_bytes!("../assets/tray.png");
+
+// Numbers we give the menu's choices, so we can tell which was picked.
+const START_WITH_WINDOWS: usize = 1;
+const QUIT: usize = 2;
+
+/// Runs the app until you choose Quit.
+pub fn run() -> Result<()> {
+    unsafe {
+        // Only one copy at a time, or there'd be two bars on top of each other.
+        if FindWindowW(CLASS, PCWSTR::null()).is_ok() {
+            println!("Spotify dash is already open.");
+            return Ok(());
+        }
+
+        // Without this, Windows would stretch the bar and make it blurry.
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
+
+        let instance = GetModuleHandleW(PCWSTR::null())?.into();
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(handle_message),
+            hInstance: instance,
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+        let window = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            CLASS,
+            w!("Spotify dash"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance),
+            None,
+        )?;
+        show(window);
+
+        // Sleep until Windows has a message for us, such as a click, then pass
+        // it to `handle_message`. This ends when you choose Quit.
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            DispatchMessageW(&message);
+        }
+    }
+    Ok(())
+}
+
+/// Prints the error if something failed, then carries on.
+pub fn report(result: Result<()>) {
+    if let Err(error) = result {
+        eprintln!("Windows returned an error: {error}");
+    }
+}
+
+/// Puts the icon and the bar on the taskbar. If the taskbar isn't ready yet,
+/// this fails, and we try again when Windows says that it is.
+fn show(window: HWND) {
+    report(add_icon(window));
+    report(open_bar(window));
+}
+
+/// Describes our icon to Windows.
+fn icon_details(window: HWND) -> NOTIFYICONDATAW {
+    let mut details = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: MENU_WANTED,
+        ..Default::default()
+    };
+    // The text shown when you hover over the icon.
+    for (space, letter) in details.szTip.iter_mut().zip("Spotify dash".encode_utf16()) {
+        *space = letter;
+    }
+    details
+}
+
+fn add_icon(window: HWND) -> Result<()> {
+    unsafe {
+        let mut details = icon_details(window);
+        // 0x00030000 is the version number Windows expects for icons.
+        details.hIcon = CreateIconFromResourceEx(ICON, true, 0x00030000, 32, 32, LR_DEFAULTCOLOR)?;
+        let added = Shell_NotifyIconW(NIM_ADD, &details).ok();
+        // Windows keeps its own copy of the picture, so we can let go of ours.
+        let _ = DestroyIcon(details.hIcon);
+        added
+    }
+}
+
+/// Opens the menu by the mouse, and does what you pick.
+fn open_menu(window: HWND) -> Result<()> {
+    unsafe {
+        let is_on = startup::is_on();
+        let tick = if is_on { MF_CHECKED } else { MF_STRING };
+        let menu = CreatePopupMenu()?;
+        AppendMenuW(menu, tick, START_WITH_WINDOWS, w!("Start with Windows"))?;
+        AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+        AppendMenuW(menu, MF_STRING, QUIT, w!("Quit"))?;
+
+        // A menu only closes when you click elsewhere if we have focus, so take
+        // it now, and give it back afterwards.
+        let last_used = GetForegroundWindow();
+        let _ = SetForegroundWindow(window);
+        let mut mouse = POINT::default();
+        GetCursorPos(&mut mouse)?;
+        // This waits here until you pick something or close the menu.
+        let flags = TPM_RETURNCMD | TPM_BOTTOMALIGN;
+        let picked = TrackPopupMenu(menu, flags, mouse.x, mouse.y, None, window, None);
+        let _ = DestroyMenu(menu);
+        // If you clicked another app to close the menu, leave that one focused.
+        if GetForegroundWindow() == window {
+            let _ = SetForegroundWindow(last_used);
+        }
+
+        match picked.0 as usize {
+            START_WITH_WINDOWS if is_on => startup::turn_off(),
+            START_WITH_WINDOWS => startup::turn_on(),
+            QUIT => DestroyWindow(window),
+            _ => Ok(()), // closed without picking anything
+        }
+    }
+}
+
+/// Windows calls this each time something happens to the hidden window.
+extern "system" fn handle_message(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match message {
+            MENU_WANTED => {
+                // The icon also tells us about mouse movement. We want clicks.
+                let mouse_event = lparam.0 as u32;
+                if mouse_event == WM_LBUTTONUP || mouse_event == WM_RBUTTONUP {
+                    report(open_menu(window));
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                // Tidy up, then end the wait in `run`.
+                close_bar();
+                let _ = Shell_NotifyIconW(NIM_DELETE, &icon_details(window));
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            // Windows sends this to every app when the taskbar has (re)started.
+            _ if message == RegisterWindowMessageW(w!("TaskbarCreated")) => {
+                close_bar();
+                show(window);
+                LRESULT(0)
+            }
+            // Let Windows deal with everything else in its usual way.
+            _ => DefWindowProcW(window, message, wparam, lparam),
+        }
+    }
+}

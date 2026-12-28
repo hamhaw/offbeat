@@ -1,31 +1,43 @@
 // A small remote control for the Spotify app.
 //
-//   cargo run              shows the current song
+//   cargo run              opens the bar (right-click it to quit)
+//   cargo run -- song      prints the current song
 //   cargo run -- pause     pauses it
 //   cargo run -- watch     stays open and prints each new song
-//   cargo run -- bar       shows the bar (right-click it to close)
 //
 // The other commands are play, toggle, next, previous, repeat and shuffle.
 //
-// This file reads the command. The code that talks to Spotify is in media.rs, the bar on screen
-// is in window.rs, and its drawing is in paint.rs.
+// This file reads the command. The other files are:
+//   app.rs       keeps the app running: the icon by the clock and its menu
+//   window.rs    the bar on the taskbar
+//   paint.rs     draws the bar
+//   media.rs     talks to Spotify
+//   startup.rs   the "Start with Windows" setting
+
+// Makes this a desktop app, so Windows doesn't open a terminal window for it.
+#![windows_subsystem = "windows"]
 
 // Tells Rust to include our other files.
+mod app;
 mod media;
 mod paint;
+mod startup;
 mod window;
 
 use media::{Action, send, show_now_playing, watch};
-use window::show_bar;
-
+use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 fn main() {
+    // Desktop apps can't print. If we were started from a terminal, borrow it.
+    // This fails when there isn't one, and then there's nowhere to print anyway.
+    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+
     // The word typed after `cargo run --`, or empty text if there wasn't one.
     let command = std::env::args().nth(1).unwrap_or_default();
 
     let result = match command.as_str() {
-        "" => show_now_playing(),
+        "" | "bar" => app::run(),
+        "song" => show_now_playing(),
         "watch" => watch(),
-        "bar" => show_bar(),
         "play" => send(Action::Play),
         "pause" => send(Action::Pause),
         "toggle" => send(Action::Toggle),
@@ -41,7 +53,5 @@ fn main() {
     };
 
     // Every command can fail, so we handle errors once, here.
-    if let Err(error) = result {
-        eprintln!("Windows returned an error: {error}");
-    }
+    app::report(result);
 }
