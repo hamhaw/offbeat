@@ -5,27 +5,29 @@
 // so each call has to sit inside `unsafe`. It means "Rust can't check this
 // part, so we have to be careful here", not that it's dangerous.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Shell::{
     QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GWL_STYLE,
-    GetForegroundWindow, GetWindowRect, HWND_TOP, IDC_ARROW, KillTimer, LoadCursorW, MA_NOACTIVATE,
-    PostMessageW, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetForegroundWindow,
-    SetParent, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EVENT_OBJECT_LOCATIONCHANGE, FindWindowExW,
+    FindWindowW, GWL_STYLE, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, HWND_TOP,
+    IDC_ARROW, KillTimer, LoadCursorW, MA_NOACTIVATE, OBJID_WINDOW, PostMessageW, RegisterClassW,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetForegroundWindow, SetParent, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WINEVENT_OUTOFCONTEXT, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result, w};
 
-use crate::app::{MENU_WANTED, report};
+use crate::app::report;
 use crate::media::{Action, NowPlaying};
 use crate::paint::{BUTTONS, Button, Painter};
 use crate::worker::Worker;
@@ -33,11 +35,12 @@ use crate::worker::Worker;
 // Our own message, sent when the worker has news about the song. Windows keeps
 // the numbers from WM_APP upwards free for apps to use.
 const SONG_CHANGED: u32 = WM_APP;
+const ICONS_MOVED: u32 = WM_APP + 1;
 
 // Windows' message for "the mouse has left".
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
-/// What a long title is doing.
+/// What text that's too long is doing.
 #[derive(Clone, Copy, PartialEq)]
 enum Scroll {
     Still,
@@ -51,8 +54,6 @@ enum Scroll {
 struct Bar {
     window: HWND,
     taskbar: HWND,
-    // The hidden window from app.rs, which opens the menu.
-    app: HWND,
     painter: Painter,
     song: Option<NowPlaying>,
     // Talks to Spotify for us, so that the bar never has to wait.
@@ -65,6 +66,8 @@ struct Bar {
     scroll: Scroll,
     // Whether the mouse is on the bar, but not on a button.
     on_text: bool,
+    // Never read, but Windows stops telling us about the icons without it.
+    _follow: Follow,
     // The window you were using before the mouse reached the bar.
     last_used: HWND,
 }
@@ -73,6 +76,9 @@ thread_local! {
     // Windows calls `handle_message` for us, so we can't hand it the bar
     // directly. We keep it here, where that function can reach it.
     static BAR: RefCell<Option<Bar>> = const { RefCell::new(None) };
+
+    // The icons by the clock, and the bar to tell when they move.
+    static FOLLOWING: Cell<Option<(HWND, HWND)>> = const { Cell::new(None) };
 }
 
 // Sizes at 100% display scaling. They're scaled up for sharper screens.
@@ -86,7 +92,7 @@ const FADE_SECONDS: f32 = 0.12;
 const FADE_TIMER: usize = 1;
 const FADE_TIMER_MS: u32 = 10;
 
-/// How fast long titles scroll, in pixels per second.
+/// How fast long text scrolls, in pixels per second.
 const SCROLL_SPEED: f32 = 40.0;
 const SCROLL_TIMER: usize = 2;
 const SCROLL_TIMER_MS: u32 = 10;
@@ -94,8 +100,8 @@ const SCROLL_TIMER_MS: u32 = 10;
 const NEW_SONG_DELAY_MS: u32 = 2000;
 const MOUSE_DELAY_MS: u32 = 300;
 
-/// Puts the bar on the taskbar. `app` is the hidden window from app.rs.
-pub fn open_bar(app: HWND) -> Result<()> {
+/// Puts the bar on the taskbar.
+pub fn open_bar() -> Result<()> {
     unsafe {
         // Describe our kind of window, and say who handles its messages.
         let instance = GetModuleHandleW(PCWSTR::null())?.into();
@@ -127,7 +133,7 @@ pub fn open_bar(app: HWND) -> Result<()> {
             None,
         )?;
 
-        let attached = attach(window, taskbar, app);
+        let attached = attach(window, taskbar);
         if attached.is_err() {
             // Don't leave a half-finished bar behind.
             let _ = DestroyWindow(window);
@@ -137,7 +143,7 @@ pub fn open_bar(app: HWND) -> Result<()> {
 }
 
 /// Makes the window part of the taskbar, and fills it in.
-fn attach(window: HWND, taskbar: HWND, app: HWND) -> Result<()> {
+fn attach(window: HWND, taskbar: HWND) -> Result<()> {
     unsafe {
         // Being part of the taskbar means the bar goes wherever the taskbar
         // goes, and is covered by anything that covers it.
@@ -148,7 +154,6 @@ fn attach(window: HWND, taskbar: HWND, app: HWND) -> Result<()> {
         let mut bar = Bar {
             window,
             taskbar,
-            app,
             painter: Painter::new(window)?,
             song: None,
             worker: Worker::start(notifier(window, SONG_CHANGED)),
@@ -157,6 +162,7 @@ fn attach(window: HWND, taskbar: HWND, app: HWND) -> Result<()> {
             last_frame: Instant::now(),
             scroll: Scroll::Still,
             on_text: false,
+            _follow: Follow::start(taskbar, window)?,
             last_used: HWND::default(),
         };
         bar.paint()?;
@@ -174,6 +180,11 @@ pub fn close_bar() {
     }
 }
 
+/// Finds the part of the taskbar that holds the clock and small icons.
+fn find_icons(taskbar: HWND) -> Result<HWND> {
+    unsafe { FindWindowExW(Some(taskbar), None, w!("TrayNotifyWnd"), PCWSTR::null()) }
+}
+
 /// Puts the bar just left of the clock and the small icons beside it.
 fn place(window: HWND, taskbar: HWND) -> Result<()> {
     unsafe {
@@ -183,9 +194,8 @@ fn place(window: HWND, taskbar: HWND) -> Result<()> {
 
         let mut whole = RECT::default();
         GetWindowRect(taskbar, &mut whole)?;
-        let icons = FindWindowExW(Some(taskbar), None, w!("TrayNotifyWnd"), PCWSTR::null())?;
         let mut corner = RECT::default();
-        GetWindowRect(icons, &mut corner)?;
+        GetWindowRect(find_icons(taskbar)?, &mut corner)?;
 
         // Positions are counted from the taskbar's own top left corner.
         SetWindowPos(
@@ -200,17 +210,69 @@ fn place(window: HWND, taskbar: HWND) -> Result<()> {
     }
 }
 
+/// Asks Windows to tell us whenever the icons by the clock move, for example
+/// when a new one appears. It stops when this is dropped.
+struct Follow(HWINEVENTHOOK);
+
+impl Follow {
+    fn start(taskbar: HWND, bar: HWND) -> Result<Follow> {
+        unsafe {
+            let icons = find_icons(taskbar)?;
+            FOLLOWING.set(Some((icons, bar)));
+            // Only listen to the part of Windows that runs the taskbar, so we
+            // aren't woken up by every other window that moves.
+            let mut process = 0;
+            let thread = GetWindowThreadProcessId(icons, Some(&mut process));
+            Ok(Follow(SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                None,
+                Some(something_moved),
+                process,
+                thread,
+                WINEVENT_OUTOFCONTEXT,
+            )))
+        }
+    }
+}
+
+impl Drop for Follow {
+    fn drop(&mut self) {
+        let _ = unsafe { UnhookWinEvent(self.0) };
+    }
+}
+
+/// Windows calls this when something on the taskbar moves.
+extern "system" fn something_moved(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    moved: HWND,
+    part: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    // The bar might be busy right now, so leave it a message instead.
+    if let Some((icons, bar)) = FOLLOWING.get()
+        && moved == icons
+        && part == OBJID_WINDOW.0
+    {
+        let _ = unsafe { PostMessageW(Some(bar), ICONS_MOVED, WPARAM(0), LPARAM(0)) };
+    }
+}
+
 impl Bar {
     /// Collects the worker's news, and redraws the bar if there is any.
     fn refresh(&mut self) -> Result<()> {
         if let Some(song) = self.worker.latest() {
-            let title = |song: &Option<NowPlaying>| song.as_ref().map(|s| s.title.clone());
-            let is_new = title(&song) != title(&self.song);
+            let text = |song: &Option<NowPlaying>| {
+                let song = song.as_ref()?;
+                Some((song.title.clone(), song.artist.clone()))
+            };
+            let is_new = text(&song) != text(&self.song);
             self.song = song;
             // Without its cover, the bar is still useful, so carry on.
             report(self.load_cover());
-            // The icons by the clock may have moved since last time.
-            place(self.window, self.taskbar)?;
             if is_new {
                 self.stop_scroll();
                 // Don't spend anything on this while a game has the screen.
@@ -222,13 +284,13 @@ impl Bar {
         }
         Ok(())
     }
-    /// Scrolls the title round once, after a short wait. Does nothing if the
-    /// title fits, or is already scrolling.
+    /// Scrolls the title and artist round once, after a short wait. Does nothing
+    /// if they both fit, or are already scrolling.
     fn start_scroll(&mut self, delay_ms: u32) -> Result<()> {
         let Some(song) = &self.song else {
             return Ok(());
         };
-        if self.scroll == Scroll::Still && self.painter.scroll_distance(&song.title)?.is_some() {
+        if self.scroll == Scroll::Still && self.painter.scroll_distance(song)?.is_some() {
             self.scroll = Scroll::Waiting;
             unsafe { SetTimer(Some(self.window), SCROLL_TIMER, delay_ms, None) };
         }
@@ -250,17 +312,17 @@ impl Bar {
             unsafe { SetTimer(Some(self.window), SCROLL_TIMER, SCROLL_TIMER_MS, None) };
         }
         let distance = match &self.song {
-            Some(song) => self.painter.scroll_distance(&song.title)?,
+            Some(song) => self.painter.scroll_distance(song)?,
             None => None,
         };
-        // Stop once the title has gone all the way round.
+        // Stop once both lines have gone all the way round.
         if self.scrolled() >= distance.unwrap_or_default() {
             self.stop_scroll();
         }
         self.paint()
     }
 
-    /// How far the title has moved so far.
+    /// How far the text has moved so far.
     fn scrolled(&self) -> f32 {
         match self.scroll {
             Scroll::Moving(start) => start.elapsed().as_secs_f32() * SCROLL_SPEED,
@@ -438,6 +500,10 @@ extern "system" fn handle_message(
                 with_bar(Bar::refresh);
                 LRESULT(0)
             }
+            ICONS_MOVED => {
+                with_bar(|bar| place(bar.window, bar.taskbar));
+                LRESULT(0)
+            }
             WM_MOUSEMOVE => {
                 with_bar(|bar| bar.mouse_moved(mouse_x(lparam)));
                 LRESULT(0)
@@ -471,14 +537,9 @@ extern "system" fn handle_message(
             }
             // Don't make the bar or the taskbar the active window when clicked.
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-            WM_RBUTTONUP => {
-                // Ask for the same menu as the icon by the clock.
-                with_bar(|bar| {
-                    let event = LPARAM(WM_RBUTTONUP as isize);
-                    PostMessageW(Some(bar.app), MENU_WANTED, WPARAM(0), event)
-                });
-                LRESULT(0)
-            }
+            // Right-clicking does nothing. Without this line, the click would be
+            // passed on to the taskbar.
+            WM_RBUTTONUP => LRESULT(0),
             // Let Windows deal with everything else in its usual way.
             _ => DefWindowProcW(window, message, wparam, lparam),
         }

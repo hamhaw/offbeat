@@ -1,6 +1,6 @@
 // A small remote control for the Spotify app.
 //
-//   cargo run              opens the bar (right-click it to quit)
+//   cargo run              opens the bar (quit from its icon by the clock)
 //   cargo run -- song      prints the current song
 //   cargo run -- pause     pauses it
 //   cargo run -- watch     stays open and prints each new song

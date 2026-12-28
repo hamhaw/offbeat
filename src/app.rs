@@ -15,18 +15,18 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN,
-    TPM_RETURNCMD, TrackPopupMenu, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    GetForegroundWindow, GetMessageW, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TrackPopupMenu, WM_APP, WM_DESTROY,
+    WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, Result, w};
 
 use crate::startup;
 use crate::window::{close_bar, open_bar};
 
-/// Our own message for "the icon or the bar was clicked, so open the menu".
-pub const MENU_WANTED: u32 = WM_APP + 2;
+/// Our own message for "the icon was clicked, so open the menu".
+const MENU_WANTED: u32 = WM_APP + 2;
 
 const CLASS: PCWSTR = w!("SpotifyDashApp");
 static ICON: &[u8] = include_bytes!("../assets/tray.png");
@@ -92,7 +92,7 @@ pub fn report(result: Result<()>) {
 /// this fails, and we try again when Windows says that it is.
 fn show(window: HWND) {
     report(add_icon(window));
-    report(open_bar(window));
+    report(open_bar());
 }
 
 /// Describes our icon to Windows.
@@ -127,37 +127,57 @@ fn add_icon(window: HWND) -> Result<()> {
 /// Opens the menu by the mouse, and does what you pick.
 fn open_menu(window: HWND) -> Result<()> {
     unsafe {
-        let is_on = startup::is_on();
-        let tick = if is_on { MF_CHECKED } else { MF_STRING };
+        let mut mouse = POINT::default();
+        GetCursorPos(&mut mouse)?;
+        // A menu only closes when you click elsewhere if we have focus, so take
+        // it now, and give it back afterwards.
+        let last_used = GetForegroundWindow();
+        let _ = SetForegroundWindow(window);
+
+        let mut picked = show_menu(window, mouse)?;
+        while picked == START_WITH_WINDOWS {
+            report(if startup::is_on() {
+                startup::turn_off()
+            } else {
+                startup::turn_on()
+            });
+            // Windows closes a menu when you pick something, so open it again
+            // to show that the tick has changed.
+            picked = show_menu(window, mouse)?;
+        }
+
+        // If you clicked another app to close the menu, leave that one focused.
+        if GetForegroundWindow() == window {
+            let _ = SetForegroundWindow(last_used);
+        }
+        if picked == QUIT {
+            DestroyWindow(window)?;
+        }
+    }
+    Ok(())
+}
+
+/// Shows the menu, and waits until you pick something. Gives back the number of
+/// your choice, or 0 if you closed the menu.
+fn show_menu(window: HWND, position: POINT) -> Result<usize> {
+    unsafe {
+        // Check every time, as it can also be changed in Task Manager.
+        let tick = if startup::is_on() {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
         let menu = CreatePopupMenu()?;
         AppendMenuW(menu, tick, START_WITH_WINDOWS, w!("Start with Windows"))?;
         AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
         AppendMenuW(menu, MF_STRING, QUIT, w!("Quit"))?;
 
-        // A menu only closes when you click elsewhere if we have focus, so take
-        // it now, and give it back afterwards.
-        let last_used = GetForegroundWindow();
-        let _ = SetForegroundWindow(window);
-        let mut mouse = POINT::default();
-        GetCursorPos(&mut mouse)?;
-        // This waits here until you pick something or close the menu.
         let flags = TPM_RETURNCMD | TPM_BOTTOMALIGN;
-        let picked = TrackPopupMenu(menu, flags, mouse.x, mouse.y, None, window, None);
+        let picked = TrackPopupMenu(menu, flags, position.x, position.y, None, window, None);
         let _ = DestroyMenu(menu);
-        // If you clicked another app to close the menu, leave that one focused.
-        if GetForegroundWindow() == window {
-            let _ = SetForegroundWindow(last_used);
-        }
-
-        match picked.0 as usize {
-            START_WITH_WINDOWS if is_on => startup::turn_off(),
-            START_WITH_WINDOWS => startup::turn_on(),
-            QUIT => DestroyWindow(window),
-            _ => Ok(()), // closed without picking anything
-        }
+        Ok(picked.0 as usize)
     }
 }
-
 /// Windows calls this each time something happens to the hidden window.
 extern "system" fn handle_message(
     window: HWND,
