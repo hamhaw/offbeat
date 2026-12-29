@@ -33,6 +33,8 @@ const RIGHT: f32 = PANEL_WIDTH as f32 - PADDING;
 const ROOM: f32 = RIGHT - LEFT;
 const CORNER_GAP: f32 = 4.0;
 const CORNER_LENGTH: f32 = 12.0;
+/// Nothing but the top corners is above this.
+const CORNERS_END: f32 = CORNER_GAP + CORNER_LENGTH;
 
 const TITLE_SIZE: f32 = 14.0;
 const TEXT_SIZE: f32 = 11.0;
@@ -114,10 +116,18 @@ pub struct PanelPainter {
     pub list: ListPainter,
     /// Where the mouse is in the window, if it's there.
     pub mouse: Option<(i32, i32)>,
-    // How many real pixels are cut off the left of the picture.
+    // How many real pixels are cut off the left of the picture, and off the top.
     cut: i32,
+    cut_top: i32,
+    // For putting each frame together while the panel opens or closes. The real
+    // picture stays as it is, so that the song can still change meanwhile.
+    opening: Option<Canvas>, // The playlists' side, drawn once and kept only while it slides. The numbers
+    // are the versions that it shows.
+    side_picture: Option<((u32, u32), ID2D1Bitmap)>,
     // What the picture shows now, or `None` if it needs drawing again.
     drawn: Option<Look>,
+    // The same, for only the playlists' side.
+    drawn_side: Option<(u32, u32, Option<Press>)>,
 }
 
 impl PanelPainter {
@@ -126,6 +136,8 @@ impl PanelPainter {
         Ok(PanelPainter {
             cut: (SIDE_WIDTH * canvas.scale).round() as i32,
             canvas,
+            cut_top: 0,
+            opening: None,
             current: None,
             old: None,
             buttons: Vec::new(),
@@ -138,7 +150,9 @@ impl PanelPainter {
             pointed: None,
             list: ListPainter::default(),
             mouse: None,
+            side_picture: None,
             drawn: None,
+            drawn_side: None,
         })
     }
 
@@ -214,11 +228,22 @@ impl PanelPainter {
             return Ok(false);
         }
 
-        if self.side > 0.0 {
+        // The player changes much more often than the playlists, for example while
+        // a long title moves. So leave the playlists alone if we can.
+        let side_look = (setup::version(), playlists::version(), self.pointed);
+        let is_side_drawn = self.drawn_side == Some(side_look);
+        let mut part = area(0.0, 0.0, self.canvas.width, self.canvas.height);
+        if is_side_drawn {
+            part.left = LEFT;
+        } else if self.side > 0.0 {
             self.prepare_side()?;
         }
-        self.canvas.draw(|| {
-            self.draw_side()?;
+        self.canvas.draw_part(part, || {
+            if is_side_drawn {
+                self.draw_corners()?;
+            } else {
+                self.draw_side()?;
+            }
             self.canvas
                 .draw_text_right("Now playing", TEXT_SIZE, RIGHT, HEADING_TOP, MUTED)?;
             self.draw_list_button()?;
@@ -244,16 +269,43 @@ impl PanelPainter {
         })?;
         // While songs are changing, every frame is different.
         self.drawn = motion.change.is_none().then_some(look);
+        self.drawn_side = Some(side_look);
         Ok(true)
     }
 
     /// Slides the playlists to `side`, from 0 (put away) to 1. This happens on
     /// every frame, so it only draws the strip that changes.
     pub fn slide_to(&mut self, side: f32) -> Result<()> {
+        if side == 0.0 || side == 1.0 {
+            self.side_picture = None; // it has arrived
+        } else {
+            self.keep_side_picture()?;
+        }
         self.side = side;
         let hidden = SIDE_WIDTH * (1.0 - self.eased_side());
         self.cut = (hidden * self.canvas.scale).round() as i32;
         self.redraw_side()
+    }
+
+    /// Draws the playlists' side once and keeps the result, unless we already have
+    /// it. Drawing every row takes too long to do for each frame of a slide.
+    pub fn keep_side_picture(&mut self) -> Result<()> {
+        let versions = (setup::version(), playlists::version());
+        if self
+            .side_picture
+            .as_ref()
+            .is_some_and(|(kept, _)| *kept == versions)
+        {
+            return Ok(());
+        }
+        self.prepare_side()?;
+        // This uses the real picture as scrap paper, so that needs drawing again.
+        self.drawn_side = None;
+        self.drawn = None;
+        let strip = area(0.0, 0.0, LEFT, self.canvas.height);
+        self.canvas.draw_part(strip, || self.draw_page(1.0))?;
+        self.side_picture = Some((versions, self.canvas.copy_left(LEFT)?));
+        Ok(())
     }
 
     /// Draws only the playlists' side again, and leaves the player as it is.
@@ -321,7 +373,8 @@ impl PanelPainter {
     /// in real pixels, and doesn't know about the part that's cut off.
     fn on_picture(&self, x: i32, y: i32) -> (f32, f32) {
         let scale = self.canvas.scale;
-        ((x + self.cut) as f32 / scale, y as f32 / scale)
+        let real = (x + self.cut, y + self.cut_top);
+        (real.0 as f32 / scale, real.1 as f32 / scale)
     }
 
     /// Works out which button is at this spot, if any. The space around each block
@@ -427,12 +480,25 @@ impl PanelPainter {
     /// Draws the corners and the playlists' side, which are what move when it
     /// slides.
     fn draw_side(&self) -> Result<()> {
-        let start = self.cut as f32 / self.canvas.scale;
-        self.canvas.draw_corners(start, CORNER_GAP, CORNER_LENGTH)?;
         let solid = self.eased_side();
-        if solid == 0.0 {
-            return Ok(());
+        if solid > 0.0 {
+            if let Some((_, picture)) = &self.side_picture {
+                let strip = area(0.0, 0.0, LEFT, self.canvas.height);
+                self.canvas.draw_bitmap(picture, strip, solid);
+            } else {
+                self.draw_page(solid)?;
+            }
         }
+        self.draw_corners()
+    }
+
+    fn draw_corners(&self) -> Result<()> {
+        let start = (self.cut as f32 / self.canvas.scale, 0.0);
+        self.canvas.draw_corners(start, CORNER_GAP, CORNER_LENGTH)
+    }
+
+    /// Draws what's on the playlists' side: the list, or a setup page.
+    fn draw_page(&self, solid: f32) -> Result<()> {
         if setup::shows_list() {
             let row = self.row_under_mouse();
             return self.list.draw(&self.canvas, row, solid);
@@ -440,12 +506,53 @@ impl PanelPainter {
         self.setup.draw(&self.canvas, self.pointed, solid)
     }
 
-    /// Shows the picture with its top right corner at this spot, so the player
-    /// stays still while the playlists slide out.
-    pub fn show(&self, right: i32, top: i32, solid: f32) -> Result<()> {
-        let whole = (self.canvas.width * self.canvas.scale).round() as i32;
-        let x = right - (whole - self.cut);
-        self.canvas.show(Some(POINT { x, y: top }), solid, self.cut)
+    /// Shows the picture with its bottom right corner at this spot, so the player
+    /// stays still while the playlists slide out. `shown` is how far the panel has
+    /// grown upwards from there, from 0 to 1.
+    pub fn show(&mut self, right: i32, bottom: i32, shown: f32) -> Result<()> {
+        let scale = self.canvas.scale;
+        let whole = (
+            (self.canvas.width * scale).round() as i32,
+            (self.canvas.height * scale).round() as i32,
+        );
+        // Windows can't show a window with no height at all, so leave a pixel.
+        self.cut_top = ((whole.1 as f32 * (1.0 - shown)).round() as i32).min(whole.1 - 1);
+        let cut = POINT {
+            x: self.cut,
+            y: self.cut_top,
+        };
+        let position = Some(POINT {
+            x: right - (whole.0 - cut.x),
+            y: bottom - (whole.1 - cut.y),
+        });
+        if shown == 1.0 {
+            self.opening = None; // only needed on the way
+            return self.canvas.show(position, 1.0, cut);
+        }
+
+        let frame = match self.opening.take() {
+            Some(frame) => frame,
+            None => self.canvas.another()?,
+        };
+        let start = (cut.x as f32 / scale, cut.y as f32 / scale);
+        let sight = area(
+            start.0,
+            start.1,
+            frame.width - start.0,
+            frame.height - start.1,
+        );
+        frame.draw_part(sight, || {
+            // Leave out the corners at the very top, as they have their own place
+            // while the edge moves.
+            let below = area(0.0, CORNERS_END, frame.width, frame.height - CORNERS_END);
+            frame.inside(below, || frame.draw_canvas(&self.canvas, shown))?;
+            frame.draw_corners(start, CORNER_GAP, CORNER_LENGTH)
+        })?;
+        // That last pixel shouldn't be seen.
+        let solid = if shown == 0.0 { 0.0 } else { 1.0 };
+        frame.show(position, solid, cut)?;
+        self.opening = Some(frame);
+        Ok(())
     }
 
     /// Draws a song's cover, title, artist and album. `offset` moves them

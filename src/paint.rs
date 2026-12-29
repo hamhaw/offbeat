@@ -1,6 +1,6 @@
 // Draws the bar's contents. The tools it uses are in canvas.rs.
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::core::Result;
 
@@ -173,7 +173,8 @@ impl Painter {
     /// Draws the whole bar. `song` is `None` when Spotify isn't open.
     pub fn draw(&self, song: Option<&NowPlaying>, motion: &Motion) -> Result<()> {
         self.canvas.draw(|| {
-            self.canvas.draw_corners(0.0, CORNER_GAP, CORNER_LENGTH)?;
+            self.canvas
+                .draw_corners((0.0, 0.0), CORNER_GAP, CORNER_LENGTH)?;
             match song {
                 Some(song) => self.draw_song(song, motion),
                 None => self
@@ -181,7 +182,7 @@ impl Painter {
                     .draw_text("Nothing playing", 12.0, PADDING, 12.0, MUTED),
             }
         })?;
-        self.canvas.show(None, 1.0, 0)
+        self.canvas.show(None, 1.0, POINT::default())
     }
 
     fn draw_song(&self, song: &NowPlaying, motion: &Motion) -> Result<()> {

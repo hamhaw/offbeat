@@ -20,12 +20,13 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCaretBlinkTime, GetCursorPos,
-    GetForegroundWindow, GetWindowRect, IDC_ARROW, KillTimer, LoadCursorW, PostMessageW,
-    RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN,
-    RegisterClassW, SW_SHOWNOACTIVATE, SetForegroundWindow, SetTimer, ShowWindow, WA_INACTIVE,
-    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
+    GetForegroundWindow, GetWindowRect, HTCLIENT, IDC_ARROW, IDC_IBEAM, KillTimer, LoadCursorW,
+    PostMessageW, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_DOWN,
+    RI_MOUSE_RIGHT_BUTTON_DOWN, RegisterClassW, SW_SHOWNOACTIVATE, SetCursor, SetForegroundWindow,
+    SetTimer, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_INPUT,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -60,9 +61,7 @@ const BLINK_TIMER: usize = 2;
 const GAP: i32 = 8;
 
 /// How long the panel takes to open or close.
-const OPEN_SECONDS: f32 = 0.16;
-/// How far it rises while it opens.
-const RISE: f32 = 12.0;
+const OPEN_SECONDS: f32 = 0.22;
 /// How long the playlists take to slide out or back in.
 const SIDE_SECONDS: f32 = 0.22;
 
@@ -342,9 +341,9 @@ impl Panel {
         Ok(())
     }
 
-    /// Shows the panel above the bar, as solid and as high as it should be now.
-    /// The picture is already drawn, so this only moves and fades it.
-    fn show(&self) -> Result<()> {
+    /// Shows the panel above the bar, as tall as it should be now. It grows up out
+    /// of the bar, the way the playlists slide out of the player.
+    fn show(&mut self) -> Result<()> {
         let mut bar = RECT::default();
         let mut taskbar = RECT::default();
         let scale = unsafe {
@@ -352,13 +351,11 @@ impl Panel {
             GetWindowRect(self.taskbar, &mut taskbar)?;
             GetDpiForWindow(self.bar) as f32 / 96.0
         };
-        let scaled = |size: i32| (size as f32 * scale) as i32;
 
         // Start quickly and slow down towards the end, like the bar's slide.
         let eased = 1.0 - (1.0 - self.shown).powi(3);
-        let below = (RISE * scale * (1.0 - eased)).round() as i32;
-        let top = taskbar.top - scaled(GAP + PANEL_HEIGHT) + below;
-        self.painter.show(bar.right, top, eased)
+        let bottom = taskbar.top - (GAP as f32 * scale) as i32;
+        self.painter.show(bar.right, bottom, eased)
     }
 
     /// Remembers which button the mouse is on, and starts a fade if that changed.
@@ -473,6 +470,19 @@ impl Panel {
             ask_about_leaving(self.window)?;
         }
         self.redraw_list()
+    }
+
+    /// Whether the mouse is on the text box right now.
+    fn is_mouse_on_text(&self) -> bool {
+        let mut mouse = POINT::default();
+        let mut window = RECT::default();
+        let found = unsafe {
+            GetCursorPos(&mut mouse)
+                .and_then(|()| GetWindowRect(self.window, &mut window))
+                .is_ok()
+        };
+        let (x, y) = (mouse.x - window.left, mouse.y - window.top);
+        found && self.painter.is_on_text(x, y)
     }
 
     /// Starts or stops sending what you type to the text box.
@@ -857,6 +867,8 @@ impl Panel {
             playlists::start_over();
         }
         report(settings::save_playlists_open(self.painter.side_open));
+        // Do the slow part before the slide begins, so that it starts smoothly.
+        self.painter.keep_side_picture()?;
         // The button looks different now.
         self.tell_bar(PANEL_CHANGED, 0)?;
         self.animate()
@@ -1034,6 +1046,14 @@ fn with_panel(action: impl FnOnce(&mut Panel) -> Result<()>) {
     });
 }
 
+/// Whether the mouse is on the panel's text box. Says no if the panel is busy.
+fn is_on_text_box() -> bool {
+    PANEL.with(|panel| {
+        let panel = panel.try_borrow();
+        panel.is_ok_and(|panel| panel.as_ref().is_some_and(Panel::is_mouse_on_text))
+    })
+}
+
 /// The mouse's y is the second 16 bits, after its x.
 fn mouse_y(lparam: LPARAM) -> i32 {
     (lparam.0 >> 16) as i16 as i32
@@ -1074,6 +1094,14 @@ extern "system" fn handle_message(
             WM_MOUSEMOVE => {
                 with_panel(|panel| panel.mouse_moved(mouse_x(lparam), mouse_y(lparam)));
                 LRESULT(0)
+            }
+            // Windows asks which cursor to show. On the text box that's the one for
+            // text, and everywhere else it's the arrow that Windows picks itself.
+            WM_SETCURSOR if lparam.0 as u16 as u32 == HTCLIENT && is_on_text_box() => {
+                if let Ok(cursor) = LoadCursorW(None, IDC_IBEAM) {
+                    SetCursor(Some(cursor));
+                }
+                LRESULT(1) // means "done, don't change it"
             }
             WM_MOUSELEAVE => {
                 with_panel(Panel::mouse_left);

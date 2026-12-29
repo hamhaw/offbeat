@@ -31,8 +31,8 @@ const SHORTEST_HEIGHT: f32 = 168.0;
 
 /// How far one notch of the mouse wheel goes.
 const NOTCH: f32 = ROW_HEIGHT * 3.0;
-/// How quickly scrolling catches up. Higher is quicker.
-const SCROLL_SPEED: f32 = 25.0;
+/// How strongly the list is pulled to where it's scrolling to. Higher is quicker.
+const SCROLL_PULL: f32 = 28.0;
 
 /// How quickly rows slide out of the way of a folder you're dragging.
 const SLIDE_SPEED: f32 = 18.0;
@@ -154,9 +154,10 @@ struct List {
     wanted: Option<Sender<Wanted>>,
     outbox: Option<Sender<News>>,
     news: Option<Receiver<News>>,
-    // Where the list is, and where it's scrolling to.
+    // Where the list is, where it's scrolling to, and how fast it's going.
     scroll: f32,
     target: f32,
+    speed: f32,
     // Where the main list was before you went to another page.
     list_scroll: f32,
     playing: Option<usize>,
@@ -523,14 +524,20 @@ pub fn move_scrollbar(top: f32) -> bool {
 /// Scrolls a little further. Says whether the list moved.
 pub fn scroll_step(seconds: f32) -> bool {
     LIST.with_borrow_mut(|list| {
-        let left = list.target - list.scroll;
-        if left == 0.0 {
+        let away = list.scroll - list.target;
+        if away == 0.0 && list.speed == 0.0 {
             return false;
         }
-        // Go part of the way that's left each time, so it slows down gently.
-        list.scroll += left * (1.0 - (-seconds * SCROLL_SPEED).exp());
-        if (list.target - list.scroll).abs() < 0.3 {
+        // This moves like something on a spring that never swings past the end.
+        // It keeps its speed when you turn the wheel again, so several notches
+        // make one smooth movement instead of a jerk for each.
+        let push = (list.speed + SCROLL_PULL * away) * seconds;
+        let faded = (-SCROLL_PULL * seconds).exp();
+        list.speed = (list.speed - SCROLL_PULL * push) * faded;
+        list.scroll = list.target + (away + push) * faded;
+        if (list.scroll - list.target).abs() < 0.3 && list.speed.abs() < 10.0 {
             list.scroll = list.target;
+            list.speed = 0.0;
         }
         true
     })
@@ -1245,6 +1252,7 @@ impl List {
         let has_moved = place != self.scroll;
         self.scroll = place;
         self.target = place;
+        self.speed = 0.0;
         has_moved
     }
 
@@ -1599,6 +1607,41 @@ mod tests {
         turn_wheel(1000.0);
         while scroll_step(0.003) {}
         assert_eq!(shown()[0], P(0));
+    }
+
+    #[test]
+    fn wheel_keeps_its_speed_and_never_goes_too_far() {
+        fill_with(&["Song"; 84]);
+        let place = || LIST.with_borrow(|list| list.scroll);
+        // How far it moves in each step, for three notches one after another.
+        let mut steps = Vec::new();
+        for _ in 0..3 {
+            turn_wheel(-1.0);
+            for _ in 0..22 {
+                let before = place();
+                scroll_step(0.003);
+                steps.push(place() - before);
+            }
+        }
+        // It may speed up or slow down, but only a little at a time.
+        assert!(steps.windows(2).all(|two| (two[1] - two[0]).abs() < 0.8));
+        while scroll_step(0.003) {
+            assert!(place() <= NOTCH * 3.0 + 0.01);
+        }
+        assert_eq!(place(), NOTCH * 3.0);
+
+        // Turning back at the very end doesn't go past it either.
+        turn_wheel(-1000.0);
+        scroll_step(0.1);
+        turn_wheel(1000.0);
+        while scroll_step(0.003) {
+            assert!(place() >= -0.01);
+        }
+        assert_eq!(place(), 0.0);
+        // Neither does one very long frame.
+        turn_wheel(-1.0);
+        scroll_step(1.0);
+        assert_eq!(place(), NOTCH);
     }
 
     #[test]

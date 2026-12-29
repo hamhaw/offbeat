@@ -14,7 +14,8 @@ use windows::core::Result;
 
 use crate::buttons::PLAY_ICON;
 use crate::canvas::{
-    BACKGROUND, Canvas, LINE_HEIGHT, MUTED, OUTLINE, Paragraph, RAISED, Shape, TEXT, area, fade,
+    BACKGROUND, Canvas, LINE_HEIGHT, MUTED, OUTLINE, PLAYING, Paragraph, RAISED, Shape, TEXT, area,
+    fade,
 };
 use crate::playlists::{self, Item, LIST_TOP, Page, PageButton, ROW_HEIGHT, Row};
 
@@ -45,6 +46,8 @@ const INDENT: f32 = 18.0;
 const END_LEFT: f32 = RIGHT - ROW_HEIGHT;
 const END_GAP: f32 = (ROW_HEIGHT - ICON_SIZE) / 2.0;
 const TICK_SIZE: f32 = 10.0;
+/// The brackets in the corners of the playlist that's playing.
+const BRACKET_LENGTH: f32 = 5.0;
 const FOLDER_NAME_LEFT: f32 = LEFT + EDGE + ICON_SIZE + 4.0;
 
 // The buttons around the list.
@@ -419,7 +422,7 @@ impl ListPainter {
         let text_top = top + (ROW_HEIGHT - LINE_HEIGHT) / 2.0;
         let (mut color, mut back) = (TEXT, BACKGROUND);
         if row.is_playing {
-            (color, back) = (BACKGROUND, TEXT);
+            back = PLAYING;
         } else if pointed.is_some() || row.is_selected || row.is_dragged {
             back = RAISED;
         }
@@ -485,6 +488,11 @@ impl ListPainter {
             canvas.fill(end, fade(back, solid))?;
             let (left, top) = (END_LEFT + END_GAP, top + END_GAP);
             canvas.draw_icon(PLAY_ICON, left, top, fade(color, solid))?;
+        }
+        // Last, so that the play button doesn't cover them.
+        if row.is_playing {
+            let space = area(LEFT, top, ROOM, ROW_HEIGHT);
+            canvas.draw_brackets(space, BRACKET_LENGTH, fade(TEXT, solid))?;
         }
         Ok(())
     }

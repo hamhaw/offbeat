@@ -5,11 +5,12 @@
 // draw a picture in memory, then hand Windows the finished picture to show.
 
 use std::cell::OnceCell;
+use std::ffi::c_void;
 
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
-    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_RECT_U, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
@@ -28,7 +29,7 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
-    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC, SelectObject,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, HBITMAP, HDC, SelectObject,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, ULW_ALPHA, UpdateLayeredWindow};
@@ -48,6 +49,8 @@ pub const DANGER: D2D1_COLOR_F = color(0xb3261e);
 /// A little lighter than the background. Shown in place of a missing cover, and
 /// behind the playlist under the mouse.
 pub const RAISED: D2D1_COLOR_F = color(0x1d1e22);
+/// Lighter again, behind the playlist that's playing.
+pub const PLAYING: D2D1_COLOR_F = color(0x2c2d32);
 pub const OUTLINE: D2D1_COLOR_F = color(0x6d6c69);
 // The part of the progress line that hasn't played yet.
 pub const DIVIDER: D2D1_COLOR_F = color(0x44454b);
@@ -132,6 +135,8 @@ pub struct Canvas {
     // The picture in memory, and the handle used to work with it.
     picture: HBITMAP,
     memory: HDC,
+    // Where the picture's first pixel is.
+    pixels: *const c_void,
     whole: RECT,
     writer: IDWriteFactory5,
     fonts: IDWriteFontCollection1,
@@ -148,8 +153,17 @@ impl Canvas {
         unsafe {
             let mut whole = RECT::default();
             GetClientRect(window, &mut whole)?;
-            let dpi = GetDpiForWindow(window) as f32;
+            Canvas::with_size(window, whole, GetDpiForWindow(window) as f32)
+        }
+    }
 
+    /// Makes another canvas of the same size for the same window.
+    pub fn another(&self) -> Result<Canvas> {
+        Canvas::with_size(self.window, self.whole, self.scale * 96.0)
+    }
+
+    fn with_size(window: HWND, whole: RECT, dpi: f32) -> Result<Canvas> {
+        unsafe {
             // SOFTWARE means the processor does the drawing. For windows this
             // small that's quick, and it leaves the graphics card to games.
             let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -189,6 +203,7 @@ impl Canvas {
                 target,
                 picture,
                 memory,
+                pixels,
                 whole,
                 writer,
                 fonts,
@@ -222,12 +237,11 @@ impl Canvas {
 
     /// Hands the finished picture to Windows. `position` can move the window too,
     /// and `solid` fades it, from 0 (invisible) to 1. `cut` leaves out that many
-    /// pixels on the left, which makes the window narrower.
-    pub fn show(&self, position: Option<POINT>, solid: f32, cut: i32) -> Result<()> {
-        let start = POINT { x: cut, y: 0 };
+    /// pixels on the left and at the top, which makes the window smaller.
+    pub fn show(&self, position: Option<POINT>, solid: f32, cut: POINT) -> Result<()> {
         let size = SIZE {
-            cx: self.whole.right - cut,
-            cy: self.whole.bottom,
+            cx: self.whole.right - cut.x,
+            cy: self.whole.bottom - cut.y,
         };
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
@@ -242,7 +256,7 @@ impl Canvas {
                 position.as_ref().map(|position| position as *const POINT),
                 Some(&size),
                 Some(self.memory),
-                Some(&start),
+                Some(&cut),
                 COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
@@ -285,21 +299,28 @@ impl Canvas {
     }
 
     /// Draws a small bracket in each corner, `gap` away from the edges. `start` is
-    /// where the left edge is, which is 0 unless part of the picture is cut off.
-    pub fn draw_corners(&self, start: f32, gap: f32, length: f32) -> Result<()> {
-        let left = start + gap;
+    /// where the top left is, which is 0, 0 unless part of the picture is cut off.
+    pub fn draw_corners(&self, start: (f32, f32), gap: f32, length: f32) -> Result<()> {
+        let (left, top) = (start.0 + gap, start.1 + gap);
         let (right, bottom) = (self.width - gap, self.height - gap);
-        for y in [gap, bottom - 1.0] {
-            self.fill(area(left, y, length, 1.0), TEXT)?;
-            self.fill(area(right - length, y, length, 1.0), TEXT)?;
+        let space = area(left, top, right - left, bottom - top);
+        self.draw_brackets(space, length, TEXT)
+    }
+
+    /// Draws a small bracket in each corner of a rectangle.
+    pub fn draw_brackets(&self, space: D2D_RECT_F, length: f32, color: D2D1_COLOR_F) -> Result<()> {
+        for y in [space.top, space.bottom - 1.0] {
+            self.fill(area(space.left, y, length, 1.0), color)?;
+            self.fill(area(space.right - length, y, length, 1.0), color)?;
         }
-        for x in [left, right - 1.0] {
-            self.fill(area(x, gap, 1.0, length), TEXT)?;
-            self.fill(area(x, bottom - length, 1.0, length), TEXT)?;
+        // These leave the corners alone, or they'd be drawn twice.
+        let rest = length - 1.0;
+        for x in [space.left, space.right - 1.0] {
+            self.fill(area(x, space.top + 1.0, 1.0, rest), color)?;
+            self.fill(area(x, space.bottom - length, 1.0, rest), color)?;
         }
         Ok(())
     }
-
     /// Draws the thin line that shows how much of the song has played.
     pub fn draw_progress(&self, left: f32, right: f32, top: f32, share: f32) -> Result<()> {
         let width = right - left;
@@ -355,6 +376,62 @@ impl Canvas {
         };
         let start = Some(pixels.as_ptr().cast());
         unsafe { self.target.CreateBitmap(shape, start, size * 4, &about) }
+    }
+
+    /// Draws another canvas's whole picture on this one. They have to be the same
+    /// size.
+    pub fn draw_canvas(&self, other: &Canvas, solid: f32) -> Result<()> {
+        let size = D2D_SIZE_U {
+            width: other.whole.right as u32,
+            height: other.whole.bottom as u32,
+        };
+        // Each pixel takes 4 bytes.
+        let row = size.width * 4;
+        let picture = unsafe {
+            // Make sure that Windows has finished drawing it.
+            let _ = GdiFlush();
+            self.target
+                .CreateBitmap(size, Some(other.pixels), row, &self.about_pixels())?
+        };
+        let everything = area(0.0, 0.0, self.width, self.height);
+        self.draw_bitmap(&picture, everything, solid);
+        Ok(())
+    }
+
+    /// Describes our kind of pixels to Direct2D.
+    fn about_pixels(&self) -> D2D1_BITMAP_PROPERTIES {
+        D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0 * self.scale,
+            dpiY: 96.0 * self.scale,
+        }
+    }
+
+    /// Keeps a copy of the left of the picture, `width` wide, to draw again later.
+    pub fn copy_left(&self, width: f32) -> Result<ID2D1Bitmap> {
+        let right = (width * self.scale).round() as u32;
+        let bottom = self.whole.bottom as u32;
+
+        let size = D2D_SIZE_U {
+            width: right,
+            height: bottom,
+        };
+        let from = D2D_RECT_U {
+            left: 0,
+            top: 0,
+            right,
+            bottom,
+        };
+        unsafe {
+            let copy = self
+                .target
+                .CreateBitmap(size, None, 0, &self.about_pixels())?;
+            copy.CopyFromRenderTarget(None, &self.target, Some(&from))?;
+            Ok(copy)
+        }
     }
 
     /// Draws an icon's shapes, with the top left of its grid at `x`, `y`.
