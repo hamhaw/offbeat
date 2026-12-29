@@ -1,4 +1,4 @@
-// The buttons on the bar and in the panel. All but one of them control Spotify.
+// The buttons on the bar and in the panel. All but two of them control Spotify.
 
 use windows::core::Result;
 
@@ -19,6 +19,8 @@ pub enum Button {
     PlayPause,
     Next,
     Repeat,
+    /// Shows the page for updating. It's only there when there's a new version.
+    Update,
     /// Slides the panel's playlists out, so it isn't for Spotify.
     Playlists,
 }
@@ -56,6 +58,13 @@ const REPEAT_ONE_ICON: &[Shape] = &[
     &[[5.0, 4.5], [6.5, 4.5], [6.5, 8.0]],
 ];
 
+// The circle for updating. The angles are in degrees, clockwise from the right.
+const CIRCLE_RADIUS: f32 = 4.8;
+const CIRCLE_START: f32 = 15.0;
+const CIRCLE_END: f32 = 315.0;
+const CIRCLE_PARTS: usize = 30;
+const TIP_LENGTH: f32 = 3.2;
+
 // An arrow pointing the way the panel will slide, next to a list.
 pub const OPEN_LIST_ICON: &[Shape] = &[
     &[[3.5, 4.0], [1.0, 6.5], [3.5, 9.0]],
@@ -70,6 +79,31 @@ pub const CLOSE_LIST_ICON: &[Shape] = &[
     &[[6.0, 10.5], [11.5, 10.5]],
 ];
 
+/// The circle with an arrow, for updating. `turn` is how far round it is, from 0
+/// to 1. It gives back the circle and the arrow's tip.
+pub fn update_icon(turn: f32) -> (Vec<[f32; 2]>, Vec<[f32; 2]>) {
+    let middle = ICON_SIZE / 2.0;
+    let turned = |x: f32, y: f32| {
+        let (sin, cos) = (turn * 360.0).to_radians().sin_cos();
+        [middle + x * cos - y * sin, middle + x * sin + y * cos]
+    };
+    // Short straight lines that look like a circle, with a gap at the top right.
+    let circle = (0..=CIRCLE_PARTS).map(|part| {
+        let share = part as f32 / CIRCLE_PARTS as f32;
+        let angle = CIRCLE_START + (CIRCLE_END - CIRCLE_START) * share;
+        let (sin, cos) = angle.to_radians().sin_cos();
+        turned(CIRCLE_RADIUS * cos, CIRCLE_RADIUS * sin)
+    });
+    let (sin, cos) = CIRCLE_END.to_radians().sin_cos();
+    let (x, y) = (CIRCLE_RADIUS * cos, CIRCLE_RADIUS * sin);
+    let tip = vec![
+        turned(x, y - TIP_LENGTH),
+        turned(x, y),
+        turned(x - TIP_LENGTH, y),
+    ];
+    (circle.collect(), tip)
+}
+
 impl Button {
     /// What to ask Spotify for when this is pressed, if anything.
     pub fn action(self) -> Option<Action> {
@@ -79,7 +113,7 @@ impl Button {
             Button::PlayPause => Action::Toggle,
             Button::Next => Action::Next,
             Button::Repeat => Action::Repeat,
-            Button::Playlists => return None,
+            Button::Update | Button::Playlists => return None,
         };
         Some(action)
     }
@@ -93,6 +127,7 @@ impl Button {
             Button::Next => NEXT_ICON,
             Button::Repeat if song.repeat == Repeat::One => REPEAT_ONE_ICON,
             Button::Repeat => REPEAT_ICON,
+            Button::Update => &[], // update_icon() makes it, as it turns
             Button::Playlists => OPEN_LIST_ICON,
         }
     }
@@ -131,7 +166,13 @@ pub fn fade_buttons(
 /// Draws one button, with the top left of its block at `left`, `top`. With a
 /// `glow` of 0 it's a plain icon, with 1 it's a solid block with a dark icon,
 /// and in between it's partway there.
-pub fn draw_button(canvas: &Canvas, icon: &[Shape], left: f32, top: f32, glow: f32) -> Result<()> {
+pub fn draw_button(
+    canvas: &Canvas,
+    icon: &[&[[f32; 2]]],
+    left: f32,
+    top: f32,
+    glow: f32,
+) -> Result<()> {
     if glow > 0.0 {
         canvas.fill(area(left, top, BLOCK_SIZE, BLOCK_SIZE), fade(TEXT, glow))?;
     }

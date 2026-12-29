@@ -76,9 +76,6 @@ pub const DIGIT_HEIGHT: f32 = 7.0;
 /// How far down each line the letters stand.
 const LETTERS_BOTTOM: f32 = 13.0;
 
-/// How big the dot is that says there's an update.
-pub const DOT_SIZE: f32 = 4.0;
-
 /// A list of points (x, y) joined by straight lines. If it ends where it began,
 /// all of its corners come out sharp.
 pub type Shape = &'static [[f32; 2]];
@@ -484,7 +481,13 @@ impl Canvas {
     }
 
     /// Draws an icon's shapes, with the top left of its grid at `x`, `y`.
-    pub fn draw_icon(&self, icon: &[Shape], x: f32, y: f32, color: D2D1_COLOR_F) -> Result<()> {
+    pub fn draw_icon(
+        &self,
+        icon: &[&[[f32; 2]]],
+        x: f32,
+        y: f32,
+        color: D2D1_COLOR_F,
+    ) -> Result<()> {
         let place = |point: &[f32; 2]| Vector2 {
             x: x + point[0],
             y: y + point[1],

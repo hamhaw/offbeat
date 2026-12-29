@@ -77,6 +77,8 @@ const OPEN_SECONDS: f32 = 0.22;
 const SIDE_SECONDS: f32 = 0.22;
 /// How long Spotify's logo takes to slide in once we're connected.
 const LOGO_SECONDS: f32 = 0.35;
+/// How long the button for updating takes to go round.
+const TURN_SECONDS: f32 = 1.0;
 
 /// How far from the middle click the mouse can be without scrolling.
 const STILL_ZONE: f32 = 8.0;
@@ -233,7 +235,9 @@ pub fn draw(motion: &Motion) {
         }
         // We may have just connected, or stopped being connected.
         let logo = panel.painter.wants_logo() as u8 as f32;
-        if panel.painter.logo_in != logo && !panel.is_closing {
+        // There may also be a new version just now.
+        let has_to_move = panel.painter.logo_in != logo || panel.painter.has_to_turn();
+        if has_to_move && !panel.is_closing {
             panel.animate()?;
         }
         if panel.painter.draw(motion)? {
@@ -380,21 +384,28 @@ impl Panel {
         if is_logo_moving {
             self.painter.slide_logo_to(logo_in)?;
         }
+        // This waits for the panel to open too.
+        let is_turning = self.painter.has_to_turn() && self.shown == 1.0 && !self.is_closing;
+        if is_turning {
+            let turn = step_towards(self.painter.turn, true, seconds / TURN_SECONDS);
+            self.painter.turn_to(turn)?;
+        }
         let is_volume_moving = volume::glide_step(seconds);
         if is_volume_moving {
             self.painter.redraw_volume()?;
         }
-        let is_part_moving = is_logo_moving || is_volume_moving;
+        let is_part_moving = is_logo_moving || is_volume_moving || is_turning;
         if is_scrolling || side_moved || is_part_moving || shown != self.shown {
             self.shown = shown;
             self.show()?;
         }
 
         let logo_done = logo_in == if has_logo { 1.0 } else { 0.0 };
+        let turn_done = !self.painter.has_to_turn();
         let side_done = side == if side_open { 1.0 } else { 0.0 };
         let is_dragging = self.held_row.as_ref().is_some_and(|held| held.has_moved);
         let is_still = !is_scrolling && !is_volume_moving && self.glide.is_none() && !is_dragging;
-        if shown == 1.0 && !self.is_closing && side_done && logo_done && is_still {
+        if shown == 1.0 && !self.is_closing && side_done && logo_done && turn_done && is_still {
             return Ok(());
         }
         unsafe {
@@ -1102,14 +1113,30 @@ impl Panel {
 
     /// Slides the playlists out, or back in if they're already out.
     fn toggle_side(&mut self) -> Result<()> {
-        self.painter.side_open = !self.painter.side_open;
-        if self.painter.side_open {
+        let opens = !self.painter.side_open;
+        if opens {
             setup::opened(self.bar);
         } else {
             playlists::start_over();
             setup::close_settings();
         }
-        report(settings::save_playlists_open(self.painter.side_open));
+        report(settings::save_playlists_open(opens));
+        self.slide_side(opens)
+    }
+
+    /// Shows the page for updating, and slides it out if it's hidden. That doesn't
+    /// count as opening your playlists, so we don't remember it.
+    fn show_update(&mut self) -> Result<()> {
+        setup::press(Press::OpenSettings, self.bar);
+        self.painter.pointed = None;
+        if self.painter.side_open {
+            return self.tell_bar(PANEL_CHANGED, 0);
+        }
+        self.slide_side(true)
+    }
+
+    fn slide_side(&mut self, opens: bool) -> Result<()> {
+        self.painter.side_open = opens;
         // Do the slow part before the slide begins, so that it starts smoothly.
         self.painter.keep_side_picture()?;
         // The button looks different now.
@@ -1159,6 +1186,9 @@ impl Panel {
         let pressed = self.painter.button_at(x, y);
         if pressed == Some(Button::Playlists) {
             return self.toggle_side();
+        }
+        if pressed == Some(Button::Update) {
+            return self.show_update();
         }
         let index = PANEL_BUTTONS
             .iter()

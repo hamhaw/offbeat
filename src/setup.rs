@@ -475,8 +475,14 @@ impl Setup {
         match page {
             Settings::Main => {
                 let (starts, remembers) = (startup::is_on(), settings::remembers_playlists());
+                parts.push(Part::Heading("Settings", ""));
+                // A new version goes first, as that's probably what you're here for.
+                let has_update = update::is_ready();
+                if has_update {
+                    parts.extend(update_parts());
+                    parts.push(Part::Space(16.0));
+                }
                 parts.extend([
-                    Part::Heading("Settings", ""),
                     Part::Tick("Start with Windows", starts, Press::StartWithWindows),
                     Part::Space(8.0),
                     Part::Tick(
@@ -496,7 +502,9 @@ impl Setup {
                     parts.push(Part::Button("Disconnect Spotify", Press::AskToDisconnect));
                     parts.push(Part::Space(16.0));
                 }
-                parts.extend(update_parts());
+                if !has_update {
+                    parts.extend(update_parts());
+                }
             }
             Settings::Disconnect => {
                 parts.extend([

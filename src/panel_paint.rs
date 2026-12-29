@@ -10,10 +10,12 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::core::Result;
 
-use crate::buttons::{BLOCK_SIZE, Button, CLOSE_LIST_ICON, OPEN_LIST_ICON, draw_button};
+use crate::buttons::{
+    BLOCK_SIZE, Button, CLOSE_LIST_ICON, OPEN_LIST_ICON, draw_button, update_icon,
+};
 use crate::canvas::{
-    BACKGROUND, BIG_COVER_RADIUS, Canvas, DIGIT_HEIGHT, DIVIDER, DOT_SIZE, LINE_HEIGHT, MUTED,
-    OUTLINE, PreparedLine, Shape, TEXT, area, fade, mix,
+    BACKGROUND, BIG_COVER_RADIUS, Canvas, DIGIT_HEIGHT, DIVIDER, LINE_HEIGHT, MUTED, OUTLINE,
+    PreparedLine, Shape, TEXT, area, fade, mix,
 };
 use crate::media::{NowPlaying, Played};
 use crate::paint::Motion;
@@ -48,6 +50,8 @@ const TEXT_SIZE: f32 = 11.0;
 
 const LIST_BUTTON_TOP: f32 = 16.0;
 const HEADING_TOP: f32 = 23.0;
+/// The button for updating goes right next to the one for the playlists.
+const UPDATE_LEFT: f32 = LEFT + BLOCK_SIZE + 2.0;
 
 /// Spotify's own icon, which their rules want next to anything that comes from
 /// them. It has to stay as it is: at least 21 pixels wide, with half of that
@@ -68,7 +72,8 @@ const LOGO_ROOM: f32 = LOGO_SIZE + 11.0;
 /// How much room the words of the link take.
 const LINK_WIDTH: f32 = 90.0;
 /// The part of the panel that both of them move in.
-const HEADING_SPACE: D2D_RECT_F = area(LEFT + 40.0, 17.0, PANEL_WIDTH as f32 - LEFT - 40.0, 26.0);
+const HEADING_LEFT: f32 = UPDATE_LEFT + BLOCK_SIZE;
+const HEADING_SPACE: D2D_RECT_F = area(HEADING_LEFT, 17.0, PANEL_WIDTH as f32 - HEADING_LEFT, 26.0);
 const COVER_TOP: f32 = 52.0;
 
 // The volume: a line as tall as the cover, to the right of it, with a small
@@ -100,15 +105,18 @@ const BUTTON_STEP: f32 = 43.0;
 /// The button that opens Spotify, which shows while nothing is playing.
 const OPEN_TOP: f32 = 124.0;
 
-/// The panel's buttons: a row from left to right, then the one at the top.
-pub const PANEL_BUTTONS: [Button; 6] = [
+/// The panel's buttons: a row from left to right, then the two at the top.
+pub const PANEL_BUTTONS: [Button; 7] = [
     Button::Shuffle,
     Button::Previous,
     Button::PlayPause,
     Button::Next,
     Button::Repeat,
+    Button::Update,
     Button::Playlists,
 ];
+/// Where the button for updating is in there.
+const UPDATE_INDEX: usize = 5;
 
 /// The song's names, from top to bottom.
 const NAMES: [Link; 3] = [Link::Song, Link::Artist, Link::Album];
@@ -171,6 +179,9 @@ pub struct PanelPainter {
     logo: Option<ID2D1Bitmap>,
     /// How far in Spotify's logo has slid, from 0 to 1.
     pub logo_in: f32,
+    /// How far the button for updating has turned, from 0 to 1. It goes round once
+    /// each time the panel opens, so that you notice it.
+    pub turn: f32,
     setup: SetupPainter,
     /// The setup button under the mouse, if there is one.
     pub pointed: Option<Press>,
@@ -200,6 +211,7 @@ impl PanelPainter {
         Ok(PanelPainter {
             logo: canvas.prepare_cover(LOGO, LOGO_SIZE, 0.0)?,
             logo_in: first_logo_in(),
+            turn: 0.0,
             cut: (SIDE_WIDTH * canvas.scale).round() as i32,
             canvas,
             cut_top: 0,
@@ -324,6 +336,7 @@ impl PanelPainter {
             self.draw_heading()?;
             self.draw_volume()?;
             self.draw_list_button()?;
+            self.draw_update_button()?;
             if !self.has_song() {
                 return self.draw_no_song();
             }
@@ -547,8 +560,15 @@ impl PanelPainter {
         let reach = -extra..BLOCK_SIZE + extra;
         for (index, button) in PANEL_BUTTONS.iter().enumerate() {
             let (left, top) = place_of(index);
-            // Without a song, there's nothing for the others to do.
-            if !self.has_song() && *button != Button::Playlists {
+            let is_there = match button {
+                Button::Update => update::is_ready(),
+                Button::Playlists => true,
+                // Without a song, there's nothing for the others to do.
+                _ => self.has_song(),
+            };
+            // These two are so close together that they have to share the space.
+            let is_past_other = *button != Button::Update || x >= left - 1.0;
+            if !is_there || !is_past_other {
                 continue;
             }
             if reach.contains(&(x - left)) && reach.contains(&(y - top)) {
@@ -696,10 +716,16 @@ impl PanelPainter {
         let right = RIGHT - LOGO_ROOM * eased;
         // The words say what a click does while the mouse is there. The usual ones
         // fade out first, and then the others fade in.
-        let (words, color) = if self.link_in > 0.5 {
-            (LINK_WORDS, fade(TEXT, self.link_in * 2.0 - 1.0))
+        let on_update = self.glow[UPDATE_INDEX];
+        let (other, change) = if on_update > self.link_in {
+            ("Update ready", on_update)
         } else {
-            ("Now playing", fade(MUTED, 1.0 - self.link_in * 2.0))
+            (LINK_WORDS, self.link_in)
+        };
+        let (words, color) = if change > 0.5 {
+            (other, fade(TEXT, change * 2.0 - 1.0))
+        } else {
+            ("Now playing", fade(MUTED, 1.0 - change * 2.0))
         };
         self.canvas
             .draw_text_right(words, TEXT_SIZE, right, HEADING_TOP, color)?;
@@ -775,19 +801,37 @@ impl PanelPainter {
         } else {
             (OPEN_LIST_ICON, self.glow[index])
         };
-        draw_button(&self.canvas, icon, left, top, glow)?;
-        // The settings are behind this button, so it says when there's an update.
-        if update::is_ready() && !self.side_open {
-            let corner = left + BLOCK_SIZE - DOT_SIZE / 2.0;
-            let dot = area(corner, top - DOT_SIZE / 2.0, DOT_SIZE, DOT_SIZE);
-            self.canvas.fill(dot, TEXT)?;
+        draw_button(&self.canvas, icon, left, top, glow)
+    }
+
+    /// Whether the button for updating still has to go round.
+    pub fn has_to_turn(&self) -> bool {
+        update::is_ready() && self.turn < 1.0
+    }
+
+    /// Turns the button for updating to here, from 0 to 1 (all the way round).
+    pub fn turn_to(&mut self, turn: f32) -> Result<()> {
+        self.turn = turn;
+        let space = area(UPDATE_LEFT, LIST_BUTTON_TOP, BLOCK_SIZE, BLOCK_SIZE);
+        self.canvas.draw_part(space, || self.draw_update_button())
+    }
+
+    /// Draws the button for updating, if there's a new version.
+    fn draw_update_button(&self) -> Result<()> {
+        if !update::is_ready() {
+            return Ok(());
         }
-        Ok(())
+        let (left, top) = place_of(UPDATE_INDEX);
+        // Starts and stops gently.
+        let eased = self.turn * self.turn * (3.0 - 2.0 * self.turn);
+        let (circle, tip) = update_icon(eased);
+        let glow = self.glow[UPDATE_INDEX];
+        draw_button(&self.canvas, &[&circle, &tip], left, top, glow)
     }
 
     fn draw_buttons(&self) -> Result<()> {
         for (index, (icon, is_on)) in self.buttons.iter().enumerate() {
-            if PANEL_BUTTONS[index] == Button::Playlists {
+            if matches!(PANEL_BUTTONS[index], Button::Update | Button::Playlists) {
                 continue; // already drawn
             }
             let (left, top) = place_of(index);
@@ -941,10 +985,11 @@ fn is_by_cover(x: f32, y: f32) -> bool {
 
 /// Where a button's block goes, from its number in `PANEL_BUTTONS`.
 fn place_of(index: usize) -> (f32, f32) {
-    if PANEL_BUTTONS[index] == Button::Playlists {
-        return (LEFT, LIST_BUTTON_TOP);
+    match PANEL_BUTTONS[index] {
+        Button::Update => (UPDATE_LEFT, LIST_BUTTON_TOP),
+        Button::Playlists => (LEFT, LIST_BUTTON_TOP),
+        _ => (LEFT + BUTTON_STEP * index as f32, BUTTONS_TOP),
     }
-    (LEFT + BUTTON_STEP * index as f32, BUTTONS_TOP)
 }
 
 /// How bright the song's names should be with the mouse on this link.
@@ -984,6 +1029,12 @@ fn clock(seconds: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_which_button_is_for_updating() {
+        assert!(PANEL_BUTTONS[UPDATE_INDEX] == Button::Update);
+        assert!(PANEL_BUTTONS.last() == Some(&Button::Playlists));
+    }
 
     #[test]
     fn names_fade_there_and_back() {

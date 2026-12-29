@@ -31,7 +31,7 @@ You need 64-bit Windows 11 and the [Spotify app](https://www.spotify.com/downloa
 
 **Windows may say it protected your PC.** It does that for apps that haven't paid for a certificate, and this one hasn't. If you downloaded it from this page, click **More info**, then **Run anyway**.
 
-When there's a new version, a small dot appears on the button that opens your playlists. Open the settings there and click **Update**. Offbeat downloads it, closes for a moment and opens again. Your playlist folders, settings and sign-in stay as they are, and the download is deleted. You can also download the new `.msi` yourself and click through it.
+When there's a new version, a round arrow appears next to the button that opens your playlists. Click it, and then click **Update**. Offbeat downloads it, closes for a moment and opens again. Your playlist folders, settings and sign-in stay as they are, and the download is deleted. You can also download the new `.msi` yourself and click through it.
 
 ## Set up playlists and volume
 
@@ -79,7 +79,7 @@ If a friend already has Offbeat set up, you can skip the form. They open their a
 | Rename a folder | Right-click it, then click **Rename**. Enter saves the new name |
 | Choose what's in a folder, change its order or delete it | Right-click it, then click **Edit playlists** |
 | Change the settings or disconnect Spotify | Click the sliders button above your playlists |
-| Update Offbeat | Click **Update** in the settings, when there's a new version |
+| Update Offbeat | Click the round arrow at the top, which shows when there's a new version, and then **Update** |
 | Disconnect without the panel, or quit | Click Offbeat's icon by the clock |
 
 Folders are kept on your PC and don't change anything in Spotify. Spotify doesn't share its own folders with other apps, so you make yours here.
