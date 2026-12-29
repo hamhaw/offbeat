@@ -80,6 +80,7 @@ If a friend already has Offbeat set up, you can skip the form. They open their a
 | Choose what's in a folder, change its order or delete it | Right-click it, then click **Edit playlists** |
 | Change the settings or disconnect Spotify | Click the sliders button above your playlists |
 | Update Offbeat | Click the round arrow at the top, which shows when there's a new version, and then **Update** |
+| Look for updates now, or turn that off | Click **Check now**, or untick **Check for updates**, in the settings |
 | Quit Offbeat | Click **Quit Offbeat** in the settings, or click Offbeat's icon by the clock and then **Quit** |
 | Disconnect without the panel | Click Offbeat's icon by the clock |
 
@@ -90,11 +91,12 @@ Folders are kept on your PC and don't change anything in Spotify. Spotify doesn'
 - **It says nothing is playing:** open the Spotify app on this PC and play a song. Offbeat can't see music that's playing in a browser.
 - **I can't find the icon by the clock:** click the small arrow there, as Windows hides new icons.
 - **Spotify doesn't accept the address:** click **Redirect URI** in step 2 to copy it, instead of typing it. It has to match exactly.
+- **An update didn't work:** you still have the version you had. Try again, or download the `.msi` from the [latest release](../../releases/latest) and click through it.
 - **A playlist won't start:** check that you have Premium. If Spotify is closed, Offbeat opens it first, which takes a moment.
 
 ## Your privacy
 
-- Offbeat only talks to Spotify, and to GitHub to look for updates, which you can turn off. There are no ads, no tracking, and nothing is sent to me.
+- Offbeat only talks to Spotify, and to GitHub for updates. You can turn off the automatic checks. There are no ads, no tracking, and nothing is sent to me.
 - You type your password on Spotify's page, so Offbeat never sees it.
 - Your sign-in is kept in Windows Credential Manager, and your folders in `%APPDATA%\Offbeat`. **Disconnect Spotify**, in the settings or the menu of the icon by the clock, deletes your sign-in and lets you choose whether to delete your folders too.
 

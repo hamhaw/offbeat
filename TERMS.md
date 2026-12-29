@@ -19,6 +19,11 @@ You agree not to:
 - change Spotify's services, or make something new that's based on them
 - decompile, reverse-engineer or take apart Spotify's services, or try to get their source code in any other way, as far as the law allows this rule
 
+## Updates
+
+- Offbeat can look for new versions, and you can turn that off in its settings. It only installs one when you click **Update**.
+- This agreement covers new versions too. You don't have to update, but an old version may stop working, for example when Spotify changes something.
+
 ## No promises
 
 - Offbeat comes "as is". I try to make it work well, but I can't promise that it always will, or that Spotify will always let it work.
@@ -45,4 +50,4 @@ You can stop at any time: disconnect Spotify in Offbeat's settings or from its i
 
 ## Changes and questions
 
-If this agreement changes, the new version goes on this page with a new date. For questions, open an issue on [Offbeat's GitHub page](https://github.com/hamhaw/offbeat/issues). Issues are public, so please don't put anything private in one.
+If this agreement changes, the new version goes on this page with a new date. Updating inside Offbeat doesn't show it to you again, so if something important changes, the notes under **What's new** say so before you update. For questions, open an issue on [Offbeat's GitHub page](https://github.com/hamhaw/offbeat/issues). Issues are public, so please don't put anything private in one.

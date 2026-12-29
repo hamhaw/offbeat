@@ -2,7 +2,7 @@
 
 *29 December 2026*
 
-**In short:** Offbeat has no server. Your information stays on your PC. Offbeat only talks to Spotify, and to GitHub to look for updates. I can't see any of it.
+**In short:** Offbeat has no server. Your information stays on your PC. Offbeat only talks to Spotify, and to GitHub to look for updates and download them. I can't see any of it.
 
 This policy covers everything Offbeat does with your information. hamhaw makes Offbeat and is responsible for it. Spotify isn't.
 
@@ -40,7 +40,9 @@ Offbeat only reads your clipboard when you paste something: with **Paste ID**, o
 
 When it starts, and once a day while it's open, Offbeat asks GitHub, where I share it, what the newest version is. It also asks when you click **Check now**. GitHub can see your internet address then, like any website you visit, and that Offbeat is asking. Offbeat doesn't send your name, your Spotify account or anything about your music. You can turn off the automatic checks with **Check for updates** in the settings.
 
-Nothing is downloaded until you click **Update**. The installer then comes from GitHub too, and Offbeat deletes it from your PC afterwards.
+Nothing is downloaded or installed until you click **Update**. Offbeat then downloads the installer from GitHub, checks that it's the right file, installs it and opens again. It keeps the installer and a copy of itself in Windows' folder for temporary files while it does that, and deletes both afterwards. Your sign-in, folders and settings stay as they are, and updating doesn't send them anywhere.
+
+**What's new** and **Privacy policy** open a page on GitHub in your own browser.
 
 ## Who gets it
 
@@ -66,4 +68,4 @@ Offbeat isn't meant for children.
 
 ## Changes and questions
 
-If this policy changes, the new version goes on this page with a new date. For questions about your information, open an issue on [Offbeat's GitHub page](https://github.com/hamhaw/offbeat/issues). Issues are public, so please don't put anything private in one.
+If this policy changes, the new version goes on this page with a new date. Updating inside Offbeat doesn't show it to you again, so if something important changes, the notes under **What's new** say so before you update. For questions about your information, open an issue on [Offbeat's GitHub page](https://github.com/hamhaw/offbeat/issues). Issues are public, so please don't put anything private in one.

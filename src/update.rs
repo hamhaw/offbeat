@@ -1,8 +1,7 @@
 // Finds new versions of Offbeat on our GitHub page, and installs them.
 //
 // We look when Offbeat starts, and then once a day, unless you turn that off in the
-// settings. Nothing is
-// downloaded or installed until you click Update. Then:
+// settings. Nothing is downloaded or installed until you click Update. Then:
 //   1. We download the installer, and check that it arrived in one piece.
 //   2. We open a copy of ourselves, the helper, and quit. Windows can't replace a
 //      program that's open.
