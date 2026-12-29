@@ -1,13 +1,25 @@
 # Offbeat
 
-A small remote for Spotify that lives on the Windows 11 taskbar.
+A small Spotify remote that lives on your Windows 11 taskbar.
 
-<img src="docs/offbeat.png" width="452" alt="Offbeat's bar on the taskbar, with its panel open above it. The panel shows playlists in folders on the left, and the song that's playing on the right.">
+**[Download](../../releases/latest)** · [Set up playlists](#set-up-playlists-and-volume) · [Using it](#using-it) · [Privacy](PRIVACY.md)
 
-- See what's playing, and pause or skip without leaving what you're doing
-- Click the song for the cover, shuffle, repeat and a progress line you can drag
-- Pick a playlist, filter them by typing, and sort them into folders
-- It's small and light, and stays out of the way of fullscreen games
+<img src="docs/bar.png" width="834" alt="Offbeat's bar on the Windows taskbar, next to the clock. It shows the song that's playing, with buttons for previous, pause and next.">
+
+Click the song to open the panel, and the list button to see your playlists:
+
+<p>
+  <img src="docs/panel.png" width="49%" alt="Offbeat's panel above the taskbar, with the cover, the volume, the progress line and the buttons.">
+  <img src="docs/playlists.png" width="49%" alt="The same panel with the playlists open on its left.">
+</p>
+
+- **On the taskbar:** see what's playing, and pause or skip without leaving what you're doing
+- **One click away:** the cover, volume, shuffle, repeat and a progress line you can drag
+- **Your playlists:** play them, filter them by typing, and sort them into your own folders
+- **Light:** it does next to nothing until something changes, and stays out of the way of fullscreen games
+- **Private:** no ads, no tracking and no server of mine
+
+The bar works straight away. Playlists and volume need Spotify Premium and a short, one-time setup.
 
 ## Install
 
@@ -82,13 +94,13 @@ Folders are kept on your PC and don't change anything in Spotify. Spotify doesn'
 
 - Offbeat only talks to Spotify, and to GitHub to look for updates, which you can turn off. There are no ads, no tracking, and nothing is sent to me.
 - You type your password on Spotify's page, so Offbeat never sees it.
-- Your sign-in is kept in Windows Credential Manager, and your folders in `%APPDATA%\Offbeat`. **Disconnect**, in the settings or the menu of the icon by the clock, deletes your sign-in and lets you choose whether to delete your folders too.
+- Your sign-in is kept in Windows Credential Manager, and your folders in `%APPDATA%\Offbeat`. **Disconnect Spotify**, in the settings or the menu of the icon by the clock, deletes your sign-in and lets you choose whether to delete your folders too.
 
 The full [privacy policy](PRIVACY.md) has the details, and there's a short [user agreement](TERMS.md) too.
 
 ## Uninstall
 
-First choose **Disconnect Spotify** from the icon by the clock, or **Disconnect** in the settings, and choose whether to keep your folders. Then go to **Settings > Apps > Installed apps**, find Offbeat and click **Uninstall**. If you kept your folders, they're in `%APPDATA%\Offbeat`, which you can delete.
+First click **Disconnect Spotify**, in the settings or the menu of the icon by the clock, and choose whether to keep your folders. Then go to **Settings > Apps > Installed apps**, find Offbeat and click **Uninstall**. If you kept your folders, they're in `%APPDATA%\Offbeat`, which you can delete.
 
 ## Build it yourself
 
@@ -110,4 +122,4 @@ Offbeat is free to use, change and share, under the [MIT licence](LICENSE).
 
 ---
 
-Offbeat isn't made by Spotify or connected to it. Spotify is a trademark of Spotify AB, and so is its logo, which isn't covered by Offbeat's licence. The font is [Geist Mono](https://github.com/vercel/geist-font), under [its own licence](assets/GeistMono-LICENSE.txt).
+Offbeat isn't made by Spotify or connected to it. Spotify is a trademark of Spotify AB, and so is its logo, which isn't covered by Offbeat's licence. The album covers in the pictures belong to their owners, and aren't covered by it either. The font is [Geist Mono](https://github.com/vercel/geist-font), under [its own licence](assets/GeistMono-LICENSE.txt).
