@@ -15,13 +15,13 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, KillTimer, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, PM_QS_INPUT, PM_REMOVE, PeekMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN,
-    TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_QUIT,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetForegroundWindow, GetMessageW, KillTimer, LR_DEFAULTCOLOR, MF_CHECKED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_QS_INPUT, PM_REMOVE, PeekMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+    TPM_BOTTOMALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY,
+    WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
-use windows::core::{PCWSTR, Result, w};
+use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::account;
 use crate::settings;
@@ -39,6 +39,9 @@ const MOST_INPUT: u32 = 100;
 /// waits each time.
 const BAR_TIMER: usize = 1;
 const BAR_TIMER_MS: u32 = 250;
+
+/// The app's name and version. The version comes from Cargo.toml.
+const NAME_AND_VERSION: &str = concat!("Offbeat ", env!("CARGO_PKG_VERSION"));
 
 const CLASS: PCWSTR = w!("OffbeatApp");
 static ICON: &[u8] = include_bytes!("../assets/tray.png");
@@ -212,6 +215,9 @@ fn show_menu(window: HWND, position: POINT) -> Result<usize> {
     unsafe {
         let tick = |is_on| if is_on { MF_CHECKED } else { MF_UNCHECKED };
         let menu = CreatePopupMenu()?;
+        // Grey, as it's only there to read. Its number is 0, so it's never a choice.
+        AppendMenuW(menu, MF_GRAYED, 0, &HSTRING::from(NAME_AND_VERSION))?;
+        AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
         // Check every time, as it can also be changed in Task Manager.
         let starts = tick(startup::is_on());
         AppendMenuW(menu, starts, START_WITH_WINDOWS, w!("Start with Windows"))?;
@@ -230,6 +236,7 @@ fn show_menu(window: HWND, position: POINT) -> Result<usize> {
         Ok(picked.0 as usize)
     }
 }
+
 /// Windows calls this each time something happens to the hidden window.
 extern "system" fn handle_message(
     window: HWND,
