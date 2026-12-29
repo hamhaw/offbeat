@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{E_FAIL, HWND};
 use windows::core::{Error, Result};
 
 use crate::account::{self, ADDRESS, Playlist};
-use crate::app::report;
+use crate::app::{self, report};
 use crate::clipboard;
 use crate::folders;
 use crate::playlists;
@@ -88,6 +88,7 @@ pub enum Press {
     Disconnect {
         delete_folders: bool,
     },
+    Quit,
 }
 
 /// One piece of a page. They go underneath each other, in order.
@@ -111,6 +112,8 @@ pub enum Part {
     /// Something you can turn on or off, and whether it's on.
     Tick(&'static str, bool, Press),
     Link(&'static str, Press),
+    /// The red button above the very bottom. A page that's full leaves it out.
+    Quit(&'static str, Press),
     /// Buttons at the very bottom, on the left and right.
     Footer(Option<(&'static str, Press)>, Option<(&'static str, Press)>),
     Space(f32),
@@ -407,6 +410,7 @@ impl Setup {
             Press::WhatsNew => {
                 thread::spawn(|| report(account::open_browser(update::NEWEST_PAGE)));
             }
+            Press::Quit => report(app::quit()),
             // The function that calls this one deals with it.
             Press::Disconnect { .. } => {}
         }
@@ -535,6 +539,9 @@ impl Setup {
             Settings::Main => Press::CloseSettings,
             Settings::Disconnect => Press::OpenSettings,
         };
+        if page == Settings::Main {
+            parts.push(Part::Quit("Quit Offbeat", Press::Quit));
+        }
         let policy = (page == Settings::Main).then_some(("Privacy policy", Press::OpenPolicy));
         parts.push(Part::Footer(Some(("Back", back)), policy));
         parts

@@ -16,9 +16,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
     GetForegroundWindow, GetMessageW, KillTimer, LR_DEFAULTCOLOR, MF_CHECKED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_QS_INPUT, PM_REMOVE, PeekMessageW,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_QS_INPUT, PM_REMOVE, PeekMessageW, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
-    TPM_BOTTOMALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY,
+    TPM_BOTTOMALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY,
     WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
@@ -107,6 +107,15 @@ pub fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Quits, as soon as everything that's busy now is done.
+pub fn quit() -> Result<()> {
+    unsafe {
+        let window = FindWindowW(CLASS, PCWSTR::null())?;
+        // Windows answers this one for us, by destroying the window.
+        PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0))
+    }
 }
 
 /// Deals with any mouse and keyboard news that's waiting, and with timers that have
@@ -323,7 +332,6 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::time::Duration;
-    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
     thread_local! {
         static TIMES: Cell<u32> = const { Cell::new(0) };

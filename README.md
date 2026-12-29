@@ -80,7 +80,8 @@ If a friend already has Offbeat set up, you can skip the form. They open their a
 | Choose what's in a folder, change its order or delete it | Right-click it, then click **Edit playlists** |
 | Change the settings or disconnect Spotify | Click the sliders button above your playlists |
 | Update Offbeat | Click the round arrow at the top, which shows when there's a new version, and then **Update** |
-| Disconnect without the panel, or quit | Click Offbeat's icon by the clock |
+| Quit Offbeat | Click **Quit Offbeat** in the settings, or click Offbeat's icon by the clock and then **Quit** |
+| Disconnect without the panel | Click Offbeat's icon by the clock |
 
 Folders are kept on your PC and don't change anything in Spotify. Spotify doesn't share its own folders with other apps, so you make yours here.
 

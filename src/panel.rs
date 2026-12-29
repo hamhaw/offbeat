@@ -481,7 +481,8 @@ impl Panel {
         self.last_fade = Instant::now();
         let glow = &mut self.painter.glow;
         let buttons_done = fade_buttons(glow, &PANEL_BUTTONS, self.hovered, seconds / FADE_SECONDS);
-        if self.painter.fade_links(seconds) && buttons_done {
+        let quit_done = self.painter.fade_quit(seconds);
+        if self.painter.fade_links(seconds) && buttons_done && quit_done {
             unsafe { KillTimer(Some(self.window), FADE_TIMER)? };
         }
         self.tell_bar(PANEL_CHANGED, 0)
@@ -764,6 +765,10 @@ impl Panel {
     fn point_at_setup(&mut self, press: Option<Press>) -> Result<()> {
         if press == self.painter.pointed {
             return Ok(());
+        }
+        // The quit button fades.
+        if press == Some(Press::Quit) || self.painter.pointed == Some(Press::Quit) {
+            self.start_fade();
         }
         self.painter.pointed = press;
         if press.is_some() {

@@ -45,8 +45,11 @@ static FONT: &[u8] = include_bytes!("../assets/GeistMono-Medium.ttf");
 pub const BACKGROUND: D2D1_COLOR_F = color(0x121316);
 pub const TEXT: D2D1_COLOR_F = color(0xf2f1ee);
 pub const MUTED: D2D1_COLOR_F = color(0xa3a29f);
-/// The only colour in the app, for something you really shouldn't do.
+/// For something you really shouldn't do, and behind the quit button.
 pub const DANGER: D2D1_COLOR_F = color(0xb3261e);
+/// Brighter, so that thin lines and words in it are easy to read. These two are the
+/// only colours in the app.
+pub const RED: D2D1_COLOR_F = color(0xe5484d);
 /// A little lighter than the background. Shown in place of a missing cover, and
 /// behind the playlist under the mouse.
 pub const RAISED: D2D1_COLOR_F = color(0x1d1e22);

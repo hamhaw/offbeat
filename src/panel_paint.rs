@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::core::Result;
 
 use crate::buttons::{
-    BLOCK_SIZE, Button, CLOSE_LIST_ICON, OPEN_LIST_ICON, draw_button, update_icon,
+    BLOCK_SIZE, Button, CLOSE_LIST_ICON, FADE_SECONDS, OPEN_LIST_ICON, draw_button, update_icon,
 };
 use crate::canvas::{
     BACKGROUND, BIG_COVER_RADIUS, Canvas, DIGIT_HEIGHT, DIVIDER, LINE_HEIGHT, MUTED, OUTLINE,
@@ -151,6 +151,7 @@ struct Look {
     list_version: u32,
     volume: Option<f32>,
     pointed: Option<Press>,
+    quit_light: f32,
 }
 
 pub struct PanelPainter {
@@ -202,7 +203,7 @@ pub struct PanelPainter {
     // What the picture shows now, or `None` if it needs drawing again.
     drawn: Option<Look>,
     // The same, for only the playlists' side.
-    drawn_side: Option<(u32, u32, Option<Press>)>,
+    drawn_side: Option<(u32, u32, Option<Press>, f32)>,
 }
 
 impl PanelPainter {
@@ -312,6 +313,7 @@ impl PanelPainter {
             list_version: playlists::version(),
             volume: volume::level(),
             pointed: self.pointed,
+            quit_light: self.setup.quit_light,
         };
         if motion.change.is_none() && self.drawn.as_ref() == Some(&look) {
             return Ok(false);
@@ -319,7 +321,8 @@ impl PanelPainter {
 
         // The player changes much more often than the playlists, for example while
         // a long title moves. So leave the playlists alone if we can.
-        let side_look = (setup::version(), playlists::version(), self.pointed);
+        let light = self.setup.quit_light;
+        let side_look = (setup::version(), playlists::version(), self.pointed, light);
         let is_side_drawn = self.drawn_side == Some(side_look);
         let mut part = area(0.0, 0.0, self.canvas.width, self.canvas.height);
         if is_side_drawn {
@@ -670,6 +673,15 @@ impl PanelPainter {
         let link_in = (self.on_link == Some(Link::Playing)) as u8 as f32;
         self.link_in = link_in.clamp(self.link_in - step, self.link_in + step);
         self.name_light == light_for(self.on_link) && self.link_in == link_in
+    }
+
+    /// Lights up the quit button a bit more or less. Says whether it's there yet.
+    pub fn fade_quit(&mut self, seconds: f32) -> bool {
+        let step = seconds / FADE_SECONDS;
+        let light = (self.pointed == Some(Press::Quit)) as u8 as f32;
+        let now = self.setup.quit_light;
+        self.setup.quit_light = light.clamp(now - step, now + step);
+        self.setup.quit_light == light
     }
 
     /// Works out which link to Spotify is at this spot, if any. The logo and the

@@ -8,8 +8,8 @@ use windows::core::Result;
 
 use crate::account::ADDRESS;
 use crate::canvas::{
-    BACKGROUND, Canvas, DANGER, DIVIDER, LINE_HEIGHT, MUTED, OUTLINE, Paragraph, Shape, TEXT, area,
-    fade,
+    BACKGROUND, Canvas, DANGER, DIVIDER, LINE_HEIGHT, MUTED, OUTLINE, Paragraph, RED, Shape, TEXT,
+    area, fade, mix,
 };
 use crate::setup::{self, Part, Press};
 
@@ -20,6 +20,8 @@ const HEADING_TOP: f32 = 21.0;
 const CONTENT_TOP: f32 = 56.0;
 const FOOTER_TOP: f32 = 360.0;
 const BUTTON_HEIGHT: f32 = 28.0;
+/// The quit button stays here, a little above the footer.
+const QUIT_TOP: f32 = FOOTER_TOP - 12.0 - BUTTON_HEIGHT;
 /// The space between a box and the text inside it.
 const BOX_GAP: f32 = 7.0;
 /// How far a step's text is from its number.
@@ -44,6 +46,31 @@ const COPY_ICON: &[Shape] = &[
     ],
     &[[2.5, 7.5], [1.5, 7.5], [1.5, 1.5], [7.5, 1.5], [7.5, 2.5]],
 ];
+/// A circle that's open at the top, with a line in the opening.
+const POWER_ICON: &[Shape] = &[
+    &[
+        [8.89, 3.1],
+        [9.88, 4.15],
+        [10.51, 5.47],
+        [10.7, 6.9],
+        [10.44, 8.33],
+        [9.77, 9.61],
+        [8.73, 10.63],
+        [7.43, 11.28],
+        [6.0, 11.5],
+        [4.57, 11.28],
+        [3.27, 10.63],
+        [2.23, 9.61],
+        [1.56, 8.33],
+        [1.3, 6.9],
+        [1.49, 5.47],
+        [2.12, 4.15],
+        [3.11, 3.1],
+    ],
+    &[[6.0, 0.8], [6.0, 6.2]],
+];
+/// From the start of that icon to the words next to it.
+const POWER_ROOM: f32 = ICON_SIZE + 7.0;
 const TICK_ICON: &[Shape] = &[&[[1.5, 6.5], [4.5, 9.5], [10.5, 2.5]]];
 
 struct PlacedText {
@@ -64,6 +91,8 @@ enum Style {
     Plain,
     /// Text with a box in front, and whether it's on.
     Tick(bool),
+    /// Red, with an icon in front.
+    Quit,
 }
 
 struct PlacedButton {
@@ -83,6 +112,8 @@ pub struct SetupPainter {
     blocks: Vec<(D2D_RECT_F, D2D1_COLOR_F)>,
     outlines: Vec<D2D_RECT_F>,
     buttons: Vec<PlacedButton>,
+    /// How lit up the quit button is by the mouse, from 0 to 1.
+    pub quit_light: f32,
 }
 
 impl SetupPainter {
@@ -92,7 +123,10 @@ impl SetupPainter {
         if self.version == Some(version) {
             return Ok(());
         }
-        *self = SetupPainter::default();
+        *self = SetupPainter {
+            quit_light: self.quit_light,
+            ..Default::default()
+        };
         let mut top = CONTENT_TOP;
         for part in setup::parts() {
             top += self.place(canvas, part, top)?;
@@ -187,6 +221,18 @@ impl SetupPainter {
             Part::Link(text, press) => {
                 self.place_words(canvas, text, press, Style::Link, LEFT, top)?;
                 Ok(LINE_HEIGHT)
+            }
+            Part::Quit(text, press) => {
+                // A long message can take up its space, and that matters more. You can
+                // also quit from the icon by the clock.
+                if top <= QUIT_TOP {
+                    self.place_block(canvas, text, press, Style::Quit, QUIT_TOP)?;
+                    if let Some(button) = self.buttons.last_mut() {
+                        // Keep the icon and the words in the middle together.
+                        button.label.left += (POWER_ROOM / 2.0).round();
+                    }
+                }
+                Ok(0.0)
             }
             Part::Footer(left, right) => {
                 if let Some((text, press)) = left {
@@ -289,7 +335,7 @@ impl SetupPainter {
             let space = &button.space;
             // Text on its own is small, so let it reach a little further.
             let extra = match button.style {
-                Style::Main | Style::Outlined => 0.0,
+                Style::Main | Style::Outlined | Style::Quit => 0.0,
                 Style::Tick(_) => 3.0,
                 Style::Link | Style::Plain => 5.0,
             };
@@ -337,6 +383,16 @@ impl SetupPainter {
                 color = BACKGROUND;
             }
             Style::Outlined => canvas.draw_outline(space, fade(OUTLINE, solid))?,
+            Style::Quit => {
+                // It fades to solid red, and its words from red to white.
+                let light = self.quit_light;
+                canvas.fill(space, fade(mix(BACKGROUND, DANGER, light), solid))?;
+                canvas.draw_outline(space, fade(mix(RED, DANGER, light), solid))?;
+                color = mix(RED, TEXT, light);
+                let left = button.label.left - POWER_ROOM;
+                let top = space.top + (BUTTON_HEIGHT - ICON_SIZE) / 2.0;
+                canvas.draw_icon(POWER_ICON, left, top, fade(color, solid))?;
+            }
             Style::Tick(is_on) => {
                 if is_on || is_pointed {
                     color = TEXT;
