@@ -9,15 +9,18 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 
 use crate::account::{self, Playlist};
+use crate::app::report;
 use crate::cover;
 use crate::folders::{self, Folder, Saved};
 use crate::setup;
+use crate::source;
+use crate::spotify_app;
 use crate::window::{ACCOUNT_NEWS, notifier};
 
 // Sizes at 100% display scaling.
@@ -34,6 +37,9 @@ const SCROLL_PULL: f32 = 28.0;
 
 /// How quickly rows slide out of the way of a folder you're dragging.
 const SLIDE_SPEED: f32 = 18.0;
+
+/// Spotify can still name the old playlist just after you pick another one.
+const SETTLE_TIME: Duration = Duration::from_secs(5);
 
 /// The most letters you can type in the filter, or in a folder's name.
 const LONGEST_TEXT: usize = 60;
@@ -70,6 +76,8 @@ pub enum PageButton {
     Main,
     Back,
     Delete,
+    /// Shows the playlist in Spotify.
+    Open,
 }
 
 /// A playlist's small cover.
@@ -155,6 +163,8 @@ struct List {
     // Where the main list was before you went to another page.
     list_scroll: f32,
     playing: Option<usize>,
+    // When you last picked a playlist here.
+    picked: Option<Instant>,
     // The row you clicked last, and when.
     selected: Option<Item>,
     clicked: Option<Instant>,
@@ -214,6 +224,7 @@ pub fn fill(playlists: Vec<Playlist>, bar: HWND) {
             edition: list.edition + 1,
             ..List::default()
         };
+        list.playing = source::playlist().and_then(|uri| list.find(&uri));
         list.arrange();
     });
 }
@@ -751,6 +762,12 @@ pub fn press_button(button: PageButton) {
                 list.save();
                 list.go_to(Page::List);
             }
+            (PageButton::Open, Page::Move(index)) => {
+                let uri = list.playlists[index].uri.clone();
+                // This can take a moment, so don't make the panel wait.
+                thread::spawn(move || report(spotify_app::open_at(&uri)));
+            }
+            (PageButton::Open, _) => {}
             // The first click only asks whether you're sure.
             (PageButton::Delete, _) => list.is_deleting = true,
         }
@@ -762,6 +779,7 @@ pub fn play(index: usize, bar: HWND) {
     LIST.with_borrow_mut(|list| {
         list.version += 1;
         list.playing = Some(index);
+        list.picked = Some(Instant::now());
         list.message.clear();
         let Some(outbox) = list.outbox.clone() else {
             return;
@@ -781,6 +799,21 @@ pub fn play(index: usize, bar: HWND) {
                 },
             });
         });
+    });
+}
+
+/// Marks the playlist that Spotify says is playing, even if you started it there.
+/// `None` means that the song isn't from a playlist.
+pub fn show_playing(uri: Option<&str>) {
+    LIST.with_borrow_mut(|list| {
+        if (list.picked).is_some_and(|when| when.elapsed() < SETTLE_TIME) {
+            return;
+        }
+        let playing = uri.and_then(|uri| list.find(uri));
+        if playing != list.playing {
+            list.playing = playing;
+            list.version += 1;
+        }
     });
 }
 
@@ -816,6 +849,15 @@ pub fn receive() {
 }
 
 impl List {
+    /// Finds a playlist by Spotify's own name for it. Only the last part counts, as
+    /// there's an older way of writing the rest.
+    fn find(&self, uri: &str) -> Option<usize> {
+        let last = |uri: &str| uri.rsplit(':').next().map(str::to_string);
+        self.playlists
+            .iter()
+            .position(|playlist| last(&playlist.uri) == last(uri))
+    }
+
     /// Goes to another page. The main list stays where you left it.
     fn go_to(&mut self, page: Page) {
         if self.page == Page::List {
@@ -1311,6 +1353,32 @@ mod tests {
         press_button(PageButton::Delete);
         assert_eq!(shown(), [F(0), P(0), P(1), P(2), P(3)]);
         assert_eq!(folder(0).0, "Techno");
+    }
+
+    #[test]
+    fn marks_what_spotify_is_playing() {
+        fill_with(&["A", "B", "C"]);
+        let playing = || rows().iter().position(|row| row.is_playing);
+        assert_eq!(playing(), None);
+        show_playing(Some("spotify:playlist:1"));
+        assert_eq!(playing(), Some(1));
+        // The older way of writing it.
+        show_playing(Some("spotify:user:me:playlist:2"));
+        assert_eq!(playing(), Some(2));
+        // One that isn't yours, and then a song from an album.
+        show_playing(Some("spotify:playlist:9"));
+        assert_eq!(playing(), None);
+        show_playing(Some("spotify:playlist:0"));
+        show_playing(None);
+        assert_eq!(playing(), None);
+
+        // You've only just picked one here, so Spotify may be behind.
+        LIST.with_borrow_mut(|list| {
+            list.playing = Some(0);
+            list.picked = Some(Instant::now());
+        });
+        show_playing(Some("spotify:playlist:2"));
+        assert_eq!(playing(), Some(0));
     }
 
     #[test]

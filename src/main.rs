@@ -28,6 +28,7 @@
 //   spotify_app.rs   finds and opens the Spotify app
 //   account.rs   signs in to your Spotify account, for playlists
 //   volume.rs    Spotify's own volume
+//   source.rs    which album and playlist the song comes from
 //   worker.rs    waits for Spotify, so the bar doesn't have to
 //   startup.rs   the "Start with Windows" setting
 
@@ -51,6 +52,7 @@ mod playlists_paint;
 mod settings;
 mod setup;
 mod setup_paint;
+mod source;
 mod spotify_app;
 mod startup;
 mod volume;

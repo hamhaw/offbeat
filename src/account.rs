@@ -46,6 +46,8 @@ const DEVICES_PAGE: &str = "https://api.spotify.com/v1/me/player/devices";
 
 const VOLUME_PAGE: &str = "https://api.spotify.com/v1/me/player/volume";
 
+const PLAYER_PAGE: &str = "https://api.spotify.com/v1/me/player?additional_types=episode";
+
 /// What we ask to be allowed to do: see your playlists, find Spotify on this PC,
 /// and play something or change the volume there.
 const PERMISSIONS: &str =
@@ -98,6 +100,19 @@ pub struct Playlist {
     pub uri: String,
     /// Where its cover is on the internet, or empty if it hasn't got one.
     pub cover: String,
+}
+
+/// What's playing, and where it comes from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Playing {
+    pub title: String,
+    // Spotify's own names for these. A podcast counts as both the artist and the
+    // album of its episodes, and with several artists it's the first.
+    pub song: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    /// The playlist, if it's playing from one.
+    pub playlist: Option<String>,
 }
 
 /// Spotify on this PC, as something with a volume.
@@ -348,6 +363,38 @@ fn pick_speaker(answer: &JsonObject, pc_name: &str) -> Result<Option<Speaker>> {
         }
     }
     Ok(None)
+}
+
+/// Asks Spotify what's playing, or `None` if nothing is.
+pub fn get_playing() -> Result<Option<Playing>> {
+    let (status, answer) = ask(HttpMethod::Get()?, PLAYER_PAGE, None)?;
+    check(status, &answer)?;
+    Ok(read_playing(&answer))
+}
+
+fn read_playing(answer: &JsonObject) -> Option<Playing> {
+    let uri = |part: Result<JsonObject>| {
+        let uri = part.ok()?.GetNamedString(h!("uri")).ok()?;
+        let uri = uri.to_string_lossy();
+        // Your own files have no page on Spotify.
+        (!uri.starts_with("spotify:local")).then_some(uri)
+    };
+    let item = answer.GetNamedObject(h!("item")).ok()?;
+    let title = item.GetNamedString(h!("name")).ok()?;
+    let show = || item.GetNamedObject(h!("show"));
+    let artist = item
+        .GetNamedArray(h!("artists"))
+        .and_then(|artists| artists.GetObjectAt(0));
+    let album = item.GetNamedObject(h!("album"));
+    // This is empty if it's playing a song by itself. It can also be an album.
+    let from = uri(answer.GetNamedObject(h!("context")));
+    Some(Playing {
+        title: title.to_string_lossy(),
+        artist: uri(artist.or_else(|_| show())),
+        album: uri(album.or_else(|_| show())),
+        song: uri(Ok(item)),
+        playlist: from.filter(|uri| uri.contains(":playlist:")),
+    })
 }
 
 /// Changes Spotify's own volume, from 0 to 100.
@@ -712,6 +759,39 @@ mod tests {
             find(r#""volume_percent":null,"supports_volume":true"#),
             None
         );
+    }
+
+    #[test]
+    fn finds_out_where_a_song_comes_from() {
+        let read = |text: &str| read_playing(&JsonObject::Parse(&HSTRING::from(text)).unwrap());
+        let playing = |song: &str, artist: &str, album: &str, playlist: &str| {
+            let uri = |uri: &str| (!uri.is_empty()).then(|| format!("spotify:{uri}"));
+            Some(Playing {
+                title: "Song".to_string(),
+                song: uri(song),
+                artist: uri(artist),
+                album: uri(album),
+                playlist: uri(playlist),
+            })
+        };
+        let song = r#""item":{"name":"Song","uri":"spotify:track:t","album":{"uri":"spotify:album:a"},
+            "artists":[{"uri":"spotify:artist:1"},{"uri":"spotify:artist:2"}]}"#;
+        let list = r#""context":{"uri":"spotify:playlist:p"}"#;
+        let both = playing("track:t", "artist:1", "album:a", "playlist:p");
+        assert_eq!(read(&format!("{{{list},{song}}}")), both);
+        let no_list = playing("track:t", "artist:1", "album:a", "");
+        assert_eq!(read(&format!(r#"{{"context":null,{song}}}"#)), no_list);
+        let from_album = r#""context":{"uri":"spotify:album:a"}"#;
+        assert_eq!(read(&format!("{{{from_album},{song}}}")), no_list);
+        let podcast =
+            r#"{"item":{"name":"Song","uri":"spotify:episode:e","show":{"uri":"spotify:show:s"}}}"#;
+        assert_eq!(read(podcast), playing("episode:e", "show:s", "show:s", ""));
+        let your_file = r#"{"item":{"name":"Song","uri":"spotify:local:x","album":{"uri":null},
+            "artists":[]}}"#;
+        assert_eq!(read(your_file), playing("", "", "", ""));
+        // An advert, and nothing at all.
+        assert_eq!(read(r#"{"item":null}"#), None);
+        assert_eq!(read("{}"), None);
     }
 
     #[test]

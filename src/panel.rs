@@ -4,7 +4,6 @@
 // everything back to Windows, so it costs nothing the rest of the time.
 
 use std::cell::RefCell;
-use std::thread;
 use std::time::Instant;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -38,7 +37,7 @@ use crate::panel_paint::{PANEL_BUTTONS, PANEL_HEIGHT, PANEL_WIDTH, PanelPainter}
 use crate::playlists::{self, Item, Page, PageButton};
 use crate::settings;
 use crate::setup::{self, Press};
-use crate::spotify_app;
+use crate::source::{self, Link};
 use crate::volume;
 use crate::window::{
     FADE_TIMER_MS, PANEL_CHANGED, PANEL_DRAGGED, PANEL_PRESSED, WM_MOUSELEAVE, ask_about_leaving,
@@ -121,6 +120,8 @@ struct Panel {
     // The button under the mouse, if there is one.
     hovered: Option<Button>,
     last_fade: Instant,
+    // When the list last moved by itself.
+    last_wave: Instant,
     // How far down the scrollbar you're holding it, while you drag it.
     grip: Option<f32>,
     glide: Option<Glide>,
@@ -157,6 +158,8 @@ pub fn toggle(bar: HWND, taskbar: HWND, last_used: HWND, song: Option<&NowPlayin
         // Start with the whole list each time.
         playlists::start_over();
         volume::start_over();
+        source::set_title(song.map(|song| song.title.as_str()));
+        source::start_over();
         let was_open = settings::remembers_playlists() && settings::were_playlists_open();
         if setup::is_connected() && (was_open || song.is_none()) {
             // With nothing playing, the playlists are what you're most likely to
@@ -181,7 +184,10 @@ pub fn close_now() {
 
 /// Gets a new song ready, if the panel is open. `None` means nothing is playing.
 pub fn set_song(song: Option<&NowPlaying>) {
-    with_panel(|panel| panel.painter.set_song(song));
+    with_panel(|panel| {
+        source::set_title(song.map(|song| song.title.as_str()));
+        panel.painter.set_song(song)
+    });
 }
 
 /// Keeps the current song to one side, so it can slide away.
@@ -210,6 +216,7 @@ pub fn draw(motion: &Motion) {
     with_panel(|panel| {
         if panel.painter.has_song() && !panel.is_closing {
             volume::keep_ready(panel.bar);
+            source::keep_ready(panel.bar);
         }
         // We may have just connected, or stopped being connected.
         let logo = panel.painter.wants_logo() as u8 as f32;
@@ -277,6 +284,7 @@ impl Panel {
                 is_animating: false,
                 hovered: None,
                 last_fade: Instant::now(),
+                last_wave: Instant::now(),
                 grip: None,
                 glide: None,
                 held_row: None,
@@ -394,22 +402,30 @@ impl Panel {
         // Start quickly and slow down towards the end, like the bar's slide.
         let eased = 1.0 - (1.0 - self.shown).powi(3);
         let bottom = taskbar.top - (GAP as f32 * scale) as i32;
-        // Everything that could bring the sound wave into sight ends up here.
-        if !self.is_waving && !self.is_closing && self.painter.has_moving_wave() {
+        // Everything that could bring the sound wave into sight ends up here, and so
+        // does the mouse when it gets to another playlist.
+        self.painter.follow_mouse()?;
+        if !self.is_waving && !self.is_closing && self.painter.has_moving_list() {
             self.is_waving = true;
+            self.last_wave = Instant::now();
             unsafe { SetTimer(Some(self.window), WAVE_TIMER, WAVE_TIMER_MS, None) };
         }
         self.painter.show(bar.right, bottom, eased)
     }
 
-    /// Moves the sound wave a little. Its timer stops as soon as there's nothing
-    /// to move, so a paused song costs nothing.
+    /// Does the next step for everything in the list that moves by itself: the sound
+    /// wave, a long name, and the rows lighting up. The timer stops as soon as
+    /// there's nothing to move, so a paused song costs nothing.
     fn wave_step(&mut self) -> Result<()> {
-        if self.is_closing || !self.painter.has_moving_wave() {
+        if self.is_closing || !self.painter.has_moving_list() {
             self.is_waving = false;
             return unsafe { KillTimer(Some(self.window), WAVE_TIMER) };
         }
         self.painter.move_wave()?;
+        self.painter.scroll_name()?;
+        let seconds = self.last_wave.elapsed().as_secs_f32();
+        self.last_wave = Instant::now();
+        self.painter.fade_rows(seconds)?;
         self.show()
     }
 
@@ -422,17 +438,22 @@ impl Panel {
         if button.is_some() {
             ask_about_leaving(self.window)?;
         }
+        self.start_fade();
+        Ok(())
+    }
+
+    fn start_fade(&mut self) {
         self.last_fade = Instant::now();
         unsafe { SetTimer(Some(self.window), FADE_TIMER, FADE_TIMER_MS, None) };
-        Ok(())
     }
 
     /// Does the next step of the fade, then asks the bar to draw us.
     fn fade(&mut self) -> Result<()> {
-        let step = self.last_fade.elapsed().as_secs_f32() / FADE_SECONDS;
+        let seconds = self.last_fade.elapsed().as_secs_f32();
         self.last_fade = Instant::now();
         let glow = &mut self.painter.glow;
-        if fade_buttons(glow, &PANEL_BUTTONS, self.hovered, step) {
+        let buttons_done = fade_buttons(glow, &PANEL_BUTTONS, self.hovered, seconds / FADE_SECONDS);
+        if self.painter.fade_links(seconds) && buttons_done {
             unsafe { KillTimer(Some(self.window), FADE_TIMER)? };
         }
         self.tell_bar(PANEL_CHANGED, 0)
@@ -458,6 +479,7 @@ impl Panel {
         self.point_at_page_button(self.painter.page_button_at(x, y))?;
         self.point_at_bar(self.painter.is_on_bar(x, y))?;
         self.point_at_line(self.painter.is_on_line(x, y))?;
+        self.point_at_link(self.painter.link_at(x, y))?;
         self.point_at_setup(self.painter.press_at(x, y))?;
         self.point_at_list(Some((x, y)))?;
         self.hover(self.painter.button_at(x, y))
@@ -468,6 +490,7 @@ impl Panel {
         self.point_at_page_button(None)?;
         self.point_at_bar(false)?;
         self.point_at_line(false)?;
+        self.point_at_link(None)?;
         self.point_at_setup(None)?;
         self.point_at_list(None)?;
         self.hover(None)
@@ -721,6 +744,19 @@ impl Panel {
         }
         self.painter.on_line = on_line;
         if on_line {
+            ask_about_leaving(self.window)?;
+        }
+        self.tell_bar(PANEL_CHANGED, 0)
+    }
+
+    /// Lights up the link to Spotify under the mouse.
+    fn point_at_link(&mut self, on_link: Option<Link>) -> Result<()> {
+        if on_link == self.painter.on_link {
+            return Ok(());
+        }
+        self.painter.on_link = on_link;
+        self.start_fade();
+        if on_link.is_some() {
             ask_about_leaving(self.window)?;
         }
         self.tell_bar(PANEL_CHANGED, 0)
@@ -985,9 +1021,10 @@ impl Panel {
             self.painter.list.lit_button = self.painter.page_button_at(x, y);
             return self.tell_bar(PANEL_CHANGED, 0);
         }
-        if self.painter.is_on_open(x, y) || self.painter.is_on_logo(x, y) {
-            // This can take a moment, so don't make the panel wait.
-            thread::spawn(|| report(spotify_app::open()));
+        let is_on_open = self.painter.is_on_open(x, y);
+        let link = self.painter.link_at(x, y);
+        if let Some(link) = link.or(is_on_open.then_some(Link::Playing)) {
+            source::open(link, self.bar);
             return Ok(());
         }
         let pressed = self.painter.button_at(x, y);

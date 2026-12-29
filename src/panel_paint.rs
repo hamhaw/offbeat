@@ -6,14 +6,14 @@
 use std::cell::Cell;
 
 use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::core::Result;
 
 use crate::buttons::{BLOCK_SIZE, Button, CLOSE_LIST_ICON, OPEN_LIST_ICON, draw_button};
 use crate::canvas::{
     BACKGROUND, BIG_COVER_RADIUS, Canvas, DIGIT_HEIGHT, DIVIDER, LINE_HEIGHT, MUTED, OUTLINE,
-    PreparedLine, Shape, TEXT, area, fade,
+    PreparedLine, Shape, TEXT, area, fade, mix,
 };
 use crate::media::{NowPlaying, Played};
 use crate::paint::Motion;
@@ -21,6 +21,7 @@ use crate::playlists::{self, PageButton};
 use crate::playlists_paint::{ListPainter, Pointed};
 use crate::setup::{self, Press};
 use crate::setup_paint::SetupPainter;
+use crate::source::{LINK_WORDS, Link};
 use crate::volume;
 use crate::window::BAR_WIDTH;
 
@@ -63,6 +64,8 @@ const LOGO_SIZE: f32 = 22.0;
 const LOGO_TOP: f32 = 19.0;
 /// How far the heading moves over to make room for it.
 const LOGO_ROOM: f32 = LOGO_SIZE + 11.0;
+/// How much room the words of the link take.
+const LINK_WIDTH: f32 = 90.0;
 /// The part of the panel that both of them move in.
 const HEADING_SPACE: D2D_RECT_F = area(LEFT + 40.0, 17.0, PANEL_WIDTH as f32 - LEFT - 40.0, 26.0);
 const COVER_TOP: f32 = 52.0;
@@ -106,6 +109,15 @@ pub const PANEL_BUTTONS: [Button; 6] = [
     Button::Playlists,
 ];
 
+/// The song's names, from top to bottom.
+const NAMES: [Link; 3] = [Link::Song, Link::Artist, Link::Album];
+/// How bright they are while the mouse is somewhere else. 0 is dimmed, 1 is as
+/// bright as they get, and halfway is the usual grey.
+const NAMES_AT_REST: [f32; 3] = [1.0, 0.5, 0.5];
+/// How long a name takes to go all the way from dimmed to bright, in seconds. The
+/// words at the top take as long to change.
+const NAME_SECONDS: f32 = 0.25;
+
 /// A song that's ready to draw.
 struct PreparedSong {
     title: PreparedLine,
@@ -121,6 +133,9 @@ struct Look {
     seconds: Option<i64>,
     glow: [f32; PANEL_BUTTONS.len()],
     on_line: bool,
+    on_link: Option<Link>,
+    name_light: [f32; 3],
+    link_in: f32,
     dragged: Option<f32>,
     side_open: bool,
     setup_version: u32,
@@ -140,6 +155,12 @@ pub struct PanelPainter {
     pub glow: [f32; PANEL_BUTTONS.len()],
     /// Whether the mouse is on the progress line.
     pub on_line: bool,
+    /// The link to Spotify under the mouse, if there is one.
+    pub on_link: Option<Link>,
+    // How bright each of the song's names is now.
+    name_light: [f32; 3],
+    // How far the words at the top have changed into a link, from 0 to 1.
+    link_in: f32,
     /// Where the line is being dragged to, from 0 to 1.
     pub dragged: Option<f32>,
     /// Whether the playlists are out, or on their way.
@@ -187,6 +208,9 @@ impl PanelPainter {
             buttons: Vec::new(),
             glow: [0.0; PANEL_BUTTONS.len()],
             on_line: false,
+            on_link: None,
+            name_light: NAMES_AT_REST,
+            link_in: 0.0,
             dragged: None,
             side_open: false,
             side: 0.0,
@@ -266,6 +290,9 @@ impl PanelPainter {
             seconds: motion.progress.as_ref().map(|played| played.seconds),
             glow: self.glow,
             on_line: self.on_line,
+            on_link: self.on_link,
+            name_light: self.name_light,
+            link_in: self.link_in,
             dragged: self.dragged,
             side_open: self.side_open,
             setup_version: setup::version(),
@@ -325,6 +352,7 @@ impl PanelPainter {
     /// Slides the playlists to `side`, from 0 (put away) to 1. This happens on
     /// every frame, so it only draws the strip that changes.
     pub fn slide_to(&mut self, side: f32) -> Result<()> {
+        self.list.stop_fading();
         if side == 0.0 || side == 1.0 {
             self.side_picture = None; // it has arrived
         } else {
@@ -348,6 +376,7 @@ impl PanelPainter {
             return Ok(());
         }
         self.prepare_side()?;
+        self.list.stop_fading();
         // This uses the real picture as scrap paper, so that needs drawing again.
         self.drawn_side = None;
         self.drawn = None;
@@ -372,9 +401,55 @@ impl PanelPainter {
         }
     }
 
+    /// Follows the mouse, in case it's on a name that's too long.
+    pub fn follow_mouse(&mut self) -> Result<()> {
+        let pointed = self.row_under_mouse();
+        self.list.follow_mouse(&self.canvas, pointed)
+    }
+
+    /// Whether anything in the list moves by itself.
+    pub fn has_moving_list(&self) -> bool {
+        self.has_moving_wave()
+            || (self.row_under_mouse().is_some() && self.list.has_long_name())
+            || self.has_fading_rows()
+    }
+
+    fn has_fading_rows(&self) -> bool {
+        self.side == 1.0 && setup::shows_list() && self.list.is_fading(self.row_under_mouse())
+    }
+
+    /// Lights up the row under the mouse a bit more. `seconds` is how long the last
+    /// step took.
+    pub fn fade_rows(&mut self, seconds: f32) -> Result<()> {
+        if !self.has_fading_rows() {
+            return Ok(());
+        }
+        let pointed = self.row_under_mouse();
+        self.list.fade_rows(pointed, seconds);
+        self.redraw_side()
+    }
+
+    /// Does the next step of the name under the mouse, and draws only its row. Says
+    /// whether it moved.
+    pub fn scroll_name(&mut self) -> Result<bool> {
+        let Some(space) = self.list.scroll_name() else {
+            return Ok(false);
+        };
+        self.canvas.draw_part(space, || {
+            if self
+                .list
+                .draw_pointed(&self.canvas, self.row_under_mouse())?
+            {
+                return Ok(());
+            }
+            self.draw_side()
+        })?;
+        Ok(true)
+    }
+
     /// Whether the sound wave has to move: it's in sight, and the music is playing
     /// or only just stopped.
-    pub fn has_moving_wave(&self) -> bool {
+    fn has_moving_wave(&self) -> bool {
         self.side == 1.0
             && setup::shows_list()
             && self.list.wave.is_moving(self.is_playing)
@@ -383,6 +458,9 @@ impl PanelPainter {
 
     /// Does the next step of the sound wave, and draws only that.
     pub fn move_wave(&mut self) -> Result<()> {
+        if !self.has_moving_wave() {
+            return Ok(());
+        }
         self.list.wave.step(self.is_playing);
         let Some(space) = ListPainter::wave_space() else {
             return Ok(());
@@ -552,12 +630,38 @@ impl PanelPainter {
         setup::has_answered()
     }
 
-    /// Checks whether this spot is on Spotify's logo.
-    pub fn is_on_logo(&self, x: i32, y: i32) -> bool {
+    /// Lights up the link under the mouse a bit more, and dims the other names. Says
+    /// whether they've all arrived. `seconds` is how long the last step took.
+    pub fn fade_links(&mut self, seconds: f32) -> bool {
+        let step = seconds / NAME_SECONDS;
+        self.name_light = next_light(self.name_light, self.on_link, step);
+        let link_in = (self.on_link == Some(Link::Playing)) as u8 as f32;
+        self.link_in = link_in.clamp(self.link_in - step, self.link_in + step);
+        self.name_light == light_for(self.on_link) && self.link_in == link_in
+    }
+
+    /// Works out which link to Spotify is at this spot, if any. The logo and the
+    /// words next to it are one, and so are the song's title, artist and album.
+    pub fn link_at(&self, x: i32, y: i32) -> Option<Link> {
+        if self.logo_in < 1.0 {
+            return None; // we aren't connected, so we don't know where they go
+        }
         let (x, y) = self.on_picture(x, y);
-        let across = RIGHT - LOGO_SIZE..=RIGHT;
-        let down = LOGO_TOP..=LOGO_TOP + LOGO_SIZE;
-        self.logo_in == 1.0 && across.contains(&x) && down.contains(&y)
+        let across = RIGHT - LOGO_ROOM - LINK_WIDTH..=RIGHT;
+        if across.contains(&x) && (LOGO_TOP..=LOGO_TOP + LOGO_SIZE).contains(&y) {
+            return Some(Link::Playing);
+        }
+        let song = self.current.as_ref()?;
+        let (link, line) = if (TITLE_TOP - 2.0..ARTIST_TOP - 1.0).contains(&y) {
+            (Link::Song, &song.title)
+        } else if (ARTIST_TOP - 1.0..ALBUM_TOP - 1.0).contains(&y) {
+            (Link::Artist, &song.artist)
+        } else if (ALBUM_TOP - 1.0..ALBUM_TOP + LINE_HEIGHT - 1.0).contains(&y) {
+            (Link::Album, &song.album)
+        } else {
+            return None;
+        };
+        (LEFT..LEFT + line.width).contains(&x).then_some(link)
     }
 
     /// Moves Spotify's logo to here, from 0 (outside) to 1 (in its place).
@@ -578,8 +682,15 @@ impl PanelPainter {
         // Start quickly and slow down towards the end, like the other slides.
         let eased = 1.0 - (1.0 - self.logo_in).powi(3);
         let right = RIGHT - LOGO_ROOM * eased;
+        // The words say what a click does while the mouse is there. The usual ones
+        // fade out first, and then the others fade in.
+        let (words, color) = if self.link_in > 0.5 {
+            (LINK_WORDS, fade(TEXT, self.link_in * 2.0 - 1.0))
+        } else {
+            ("Now playing", fade(MUTED, 1.0 - self.link_in * 2.0))
+        };
         self.canvas
-            .draw_text_right("Now playing", TEXT_SIZE, right, HEADING_TOP, MUTED)?;
+            .draw_text_right(words, TEXT_SIZE, right, HEADING_TOP, color)?;
         if let Some(logo) = &self.logo
             && eased > 0.0
         {
@@ -762,11 +873,17 @@ impl PanelPainter {
         let square = area(LEFT, COVER_TOP, ROOM, ROOM);
         canvas.draw_cover(song.cover.as_ref(), square, BIG_COVER_RADIUS)?;
         let left = LEFT + offset;
+        let lines = [
+            (&song.title, TITLE_TOP),
+            (&song.artist, ARTIST_TOP),
+            (&song.album, ALBUM_TOP),
+        ];
         canvas.inside(area(LEFT, 0.0, ROOM, canvas.height), || {
-            let muted = fade(MUTED, solid);
-            canvas.draw_prepared(&song.title, left, TITLE_TOP, fade(TEXT, solid), scroll)?;
-            canvas.draw_prepared(&song.artist, left, ARTIST_TOP, muted, scroll)?;
-            canvas.draw_prepared(&song.album, left, ALBUM_TOP, muted, scroll)
+            for ((line, top), light) in lines.into_iter().zip(self.name_light) {
+                let color = fade(name_color(light), solid);
+                canvas.draw_prepared(line, left, top, color, scroll)?;
+            }
+            Ok(())
         })
     }
 
@@ -811,8 +928,53 @@ fn place_of(index: usize) -> (f32, f32) {
     (LEFT + BUTTON_STEP * index as f32, BUTTONS_TOP)
 }
 
+/// How bright the song's names should be with the mouse on this link.
+fn light_for(link: Option<Link>) -> [f32; 3] {
+    match link {
+        Some(link) if NAMES.contains(&link) => {
+            NAMES.map(|name| if name == link { 1.0 } else { 0.0 })
+        }
+        _ => NAMES_AT_REST,
+    }
+}
+
+/// Moves each name's light one `step` closer to where it should be.
+fn next_light(light: [f32; 3], link: Option<Link>, step: f32) -> [f32; 3] {
+    let mut next = light_for(link);
+    for (next, now) in next.iter_mut().zip(light) {
+        *next = next.clamp(now - step, now + step);
+    }
+    next
+}
+
+/// The colour of a name with this much light.
+fn name_color(light: f32) -> D2D1_COLOR_F {
+    if light < 0.5 {
+        mix(OUTLINE, MUTED, light * 2.0)
+    } else {
+        mix(MUTED, TEXT, light * 2.0 - 1.0)
+    }
+}
+
 /// Writes a number of seconds like a clock, so 92 becomes "1:32".
 fn clock(seconds: i64) -> String {
     // `:02` means "at least two digits", so 5 seconds is "0:05".
     format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_fade_there_and_back() {
+        let artist = Some(Link::Artist);
+        let half = next_light(NAMES_AT_REST, artist, 0.25);
+        assert_eq!(half, [0.75, 0.75, 0.25]);
+        // However big the step is, it never goes past the end.
+        assert_eq!(next_light(half, artist, 9.0), [0.0, 1.0, 0.0]);
+        // The link at the top leaves them alone.
+        assert_eq!(next_light(half, Some(Link::Playing), 9.0), NAMES_AT_REST);
+        assert_eq!(next_light(half, None, 9.0), NAMES_AT_REST);
+    }
 }

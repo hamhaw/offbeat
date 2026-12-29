@@ -16,6 +16,7 @@ use crate::account::{self, ADDRESS, Playlist};
 use crate::app::report;
 use crate::clipboard;
 use crate::playlists;
+use crate::source;
 use crate::volume;
 use crate::window::{ACCOUNT_NEWS, notifier};
 
@@ -188,6 +189,7 @@ pub fn disconnect() -> Result<()> {
     account::disconnect()?;
     playlists::clear();
     volume::clear();
+    source::clear();
     SETUP.with_borrow_mut(|setup| {
         setup.stop.store(true, Ordering::Relaxed);
         let version = setup.version + 1;

@@ -36,6 +36,7 @@ use crate::panel;
 use crate::panel_paint::PANEL_BUTTONS;
 use crate::playlists;
 use crate::setup;
+use crate::source;
 use crate::volume;
 use crate::worker::{News, Worker};
 
@@ -870,6 +871,7 @@ extern "system" fn handle_message(
                 setup::receive(window);
                 playlists::receive();
                 volume::receive();
+                source::receive();
                 with_bar(Bar::paint);
                 LRESULT(0)
             }

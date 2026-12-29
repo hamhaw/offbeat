@@ -51,6 +51,10 @@ Click the song on your taskbar, then the list button at the top of the panel, th
 | Jump to another part of the song | Drag the progress line in the panel |
 | Change Spotify's volume | Drag the line to the right of the cover, or turn the mouse wheel over it |
 | Play a playlist | Double-click it, or click the play button on its row |
+| Open what's playing in Spotify | Click **Now playing** at the top. It goes to the playlist, or to the album if the song isn't from one |
+| Open the song, artist or album in Spotify | Click its name in the panel |
+| Open another playlist in Spotify | Right-click it, then click **Open Spotify** |
+| Read a long playlist name | Rest the mouse on it, and it scrolls |
 | Find a playlist | Click the filter box and type |
 | Make a folder | Click **+** above your playlists, type a name and tick what goes in it |
 | Change the order | Drag a playlist or folder |

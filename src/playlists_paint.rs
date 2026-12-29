@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ops::Range;
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
@@ -14,10 +15,11 @@ use windows::core::Result;
 
 use crate::buttons::PLAY_ICON;
 use crate::canvas::{
-    BACKGROUND, Canvas, LINE_HEIGHT, MUTED, OUTLINE, PLAYING, Paragraph, RAISED,
-    SMALL_COVER_RADIUS, Shape, TEXT, area, fade,
+    BACKGROUND, Canvas, LINE_HEIGHT, MUTED, OUTLINE, PLAYING, Paragraph, RAISED, SCROLL_GAP,
+    SMALL_COVER_RADIUS, Shape, TEXT, area, fade, mix,
 };
 use crate::playlists::{self, Item, LIST_TOP, Page, PageButton, ROW_HEIGHT, Row};
+use crate::source::LINK_WORDS;
 use crate::wave::{WAVE_WIDTH, Wave};
 
 // Sizes at 100% display scaling.
@@ -59,8 +61,9 @@ const BUTTON_HEIGHT: f32 = 28.0;
 const ADD_BUTTON: D2D_RECT_F = area(END_LEFT, 18.0, ROW_HEIGHT, ROW_HEIGHT);
 const MAIN_BUTTON: D2D_RECT_F = area(LEFT, 316.0, ROOM, BUTTON_HEIGHT);
 const FOOTER_TOP: f32 = 358.0;
-const BACK_BUTTON: D2D_RECT_F = area(LEFT, FOOTER_TOP - 4.0, 60.0, LINE_HEIGHT + 8.0);
-const DELETE_BUTTON: D2D_RECT_F = area(RIGHT - 90.0, FOOTER_TOP - 4.0, 90.0, LINE_HEIGHT + 8.0);
+const BACK_BUTTON: D2D_RECT_F = area(LEFT, FOOTER_TOP - 4.0, 48.0, LINE_HEIGHT + 8.0);
+/// Delete or the link to Spotify, depending on the page.
+const RIGHT_BUTTON: D2D_RECT_F = area(RIGHT - 114.0, FOOTER_TOP - 4.0, 114.0, LINE_HEIGHT + 8.0);
 
 const SCROLLBAR_LEFT: f32 = RIGHT + 4.0;
 const SCROLLBAR_WIDTH: f32 = 2.0;
@@ -79,6 +82,14 @@ const ANCHOR_ICON: &[Shape] = &[
     &[[3.5, 8.0], [6.0, 10.5], [8.5, 8.0]],
 ];
 const ANCHOR_SIZE: f32 = 20.0;
+
+/// How fast a long name scrolls while the mouse is on it, in pixels per second.
+const NAME_SPEED: f32 = 40.0;
+/// How long it rests before each time round, in seconds.
+const NAME_REST: f32 = 0.6;
+
+/// How long a row takes to light up under the mouse, in seconds.
+const ROW_SECONDS: f32 = 0.15;
 
 /// The space around the text of a message.
 const MESSAGE_GAP: f32 = 7.0;
@@ -102,6 +113,7 @@ struct Words {
     main_button: Option<Paragraph>,
     back: Option<Paragraph>,
     delete: Option<Paragraph>,
+    open: Option<Paragraph>,
     message: Option<Paragraph>,
 }
 
@@ -110,6 +122,24 @@ struct FolderWords {
     name: Paragraph,
     count: Paragraph,
     is_open: bool,
+}
+
+/// How lit up a row and its play button are by the mouse, from 0 to 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Glow {
+    row: f32,
+    play: f32,
+}
+
+/// The name under the mouse, which scrolls if it doesn't fit.
+struct PointedName {
+    // Which list and playlist it is, and how much room it has.
+    key: (u32, usize, u32),
+    // All of it, or `None` if it fits.
+    full: Option<Paragraph>,
+    since: Instant,
+    // How far it has moved to the left.
+    scroll: f32,
 }
 
 #[derive(Default)]
@@ -134,6 +164,9 @@ pub struct ListPainter {
     pub anchor: Option<(f32, f32)>,
     /// The sound wave on the playlist that's playing.
     pub wave: Wave,
+    pointed_name: Option<PointedName>,
+    // Only the rows that are lit up, or on their way.
+    glow: HashMap<Item, Glow>,
     version: u32,
     edition: u32,
 }
@@ -146,6 +179,7 @@ impl ListPainter {
             self.edition = playlists::edition();
             self.names.clear();
             self.covers.clear();
+            self.glow.clear();
         }
         if self.version != playlists::version() || self.words.is_none() {
             self.version = playlists::version();
@@ -222,8 +256,12 @@ impl ListPainter {
         if is_on(BACK_BUTTON) {
             return Some(PageButton::Back);
         }
-        let can_delete = matches!(page, Page::EditFolder(_));
-        (can_delete && is_on(DELETE_BUTTON)).then_some(PageButton::Delete)
+        let button = match page {
+            Page::EditFolder(_) => PageButton::Delete,
+            Page::Move(_) => PageButton::Open,
+            _ => return None,
+        };
+        is_on(RIGHT_BUTTON).then_some(button)
     }
 
     /// Works out which row is at this spot, if any.
@@ -244,6 +282,98 @@ impl ListPainter {
             item,
             on_play: can_play && x >= END_LEFT,
         })
+    }
+
+    /// Gets the name under the mouse ready to scroll, if that's a new one.
+    pub fn follow_mouse(&mut self, canvas: &Canvas, pointed: Option<Pointed>) -> Result<()> {
+        let row = pointed.and_then(|pointed| {
+            let rows = playlists::rows();
+            rows.into_iter().find(|row| row.item == pointed.item)
+        });
+        let Some((Item::Playlist(index), is_inside)) = row.map(|row| (row.item, row.is_inside))
+        else {
+            self.pointed_name = None;
+            return Ok(());
+        };
+        let room = pointed_room(is_inside);
+        let key = (playlists::edition(), index, room as u32);
+        if (self.pointed_name.as_ref()).is_some_and(|name| name.key == key) {
+            return Ok(());
+        }
+        // Give it far more room than it needs, to find out its full width.
+        let full = canvas.prepare_row(&playlists::name(index), 10_000.0)?;
+        self.pointed_name = Some(PointedName {
+            key,
+            full: (full.width > room).then_some(full),
+            since: Instant::now(),
+            scroll: 0.0,
+        });
+        Ok(())
+    }
+
+    /// Whether any row still has to light up or go dark.
+    pub fn is_fading(&self, pointed: Option<Pointed>) -> bool {
+        let is_new = pointed.is_some_and(|pointed| !self.glow.contains_key(&pointed.item));
+        let mut rows = self.glow.iter();
+        is_new || rows.any(|(item, glow)| *glow != glow_for(*item, pointed))
+    }
+
+    /// Lights up the row under the mouse a bit more, and the others a bit less.
+    /// `seconds` is how long the last step took.
+    pub fn fade_rows(&mut self, pointed: Option<Pointed>, seconds: f32) {
+        let step = seconds / ROW_SECONDS;
+        if let Some(pointed) = pointed {
+            self.glow.entry(pointed.item).or_default();
+        }
+        self.glow.retain(|item, glow| {
+            let end = glow_for(*item, pointed);
+            glow.row = end.row.clamp(glow.row - step, glow.row + step);
+            glow.play = end.play.clamp(glow.play - step, glow.play + step);
+            end.row > 0.0 || *glow != end
+        });
+    }
+
+    /// Makes all rows dark at once, for when the list goes out of sight.
+    pub fn stop_fading(&mut self) {
+        self.glow.clear();
+    }
+
+    /// Whether the name under the mouse is too long, so that it has to scroll.
+    pub fn has_long_name(&self) -> bool {
+        (self.pointed_name.as_ref()).is_some_and(|name| name.full.is_some())
+    }
+
+    /// Moves the name under the mouse along. Gives back the part of the picture to
+    /// draw again, or `None` if it's resting.
+    pub fn scroll_name(&mut self) -> Option<D2D_RECT_F> {
+        let name = self.pointed_name.as_mut()?;
+        let distance = name.full.as_ref()?.width + SCROLL_GAP;
+        let scroll = name_scroll(name.since.elapsed().as_secs_f32(), distance);
+        if scroll == name.scroll {
+            return None;
+        }
+        name.scroll = scroll;
+        let item = Item::Playlist(name.key.1);
+        let row = playlists::rows().into_iter().find(|row| row.item == item)?;
+        let top = row.top.max(LIST_TOP);
+        let bottom = (row.top + ROW_HEIGHT).min(LIST_TOP + playlists::list_height());
+        Some(area(LEFT, top, ROOM, bottom - top))
+    }
+
+    /// Draws only the row under the mouse again. Like `draw_wave`, it says no if
+    /// something may be on top of it.
+    pub fn draw_pointed(&self, canvas: &Canvas, pointed: Option<Pointed>) -> Result<bool> {
+        let has_message = (self.words.as_ref()).is_some_and(|words| words.message.is_some());
+        let rows = playlists::rows();
+        if has_message || self.anchor.is_some() || rows.iter().any(|row| row.is_dragged) {
+            return Ok(false);
+        }
+        let row = pointed.and_then(|pointed| rows.into_iter().find(|row| row.item == pointed.item));
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        self.draw_row(canvas, playlists::page(), &row, pointed, 1.0)?;
+        Ok(true)
     }
 
     /// Where the sound wave is, if it's in sight.
@@ -269,8 +399,9 @@ impl ListPainter {
         let Some(row) = rows.into_iter().find(|row| row.is_playing) else {
             return Ok(false);
         };
-        if pointed.is_some_and(|pointed| pointed.item == row.item) {
-            return Ok(false); // the play button is there
+        let is_pointed = pointed.is_some_and(|pointed| pointed.item == row.item);
+        if is_pointed || self.glow.contains_key(&row.item) {
+            return Ok(false); // the play button is there, or still fading
         }
         // On a whole pixel, like the row itself.
         let top = (row.top * canvas.scale).round() / canvas.scale;
@@ -293,8 +424,7 @@ impl ListPainter {
             canvas.draw_paragraph(count, left, HEADING_TOP, fade(MUTED, solid))?;
         }
         if let Page::Move(index) = page {
-            let color = fade(TEXT, solid);
-            self.draw_playlist(canvas, index, false, MOVING_TOP, color, solid)?;
+            self.draw_playlist(canvas, index, false, MOVING_TOP, solid, false)?;
             canvas.fill(area(LEFT, TEXT_LINE_TOP, ROOM, 1.0), fade(OUTLINE, solid))?;
         } else {
             self.draw_text_box(canvas, words, solid)?;
@@ -417,6 +547,15 @@ impl ListPainter {
             let left = (RIGHT - delete.width).round();
             canvas.draw_paragraph(delete, left, FOOTER_TOP, fade(color, solid))?;
         }
+        if let Some(open) = &words.open {
+            let color = if is_lit(PageButton::Open) {
+                TEXT
+            } else {
+                MUTED
+            };
+            let left = (RIGHT - open.width).round();
+            canvas.draw_paragraph(open, left, FOOTER_TOP, fade(color, solid))?;
+        }
         Ok(())
     }
 
@@ -446,18 +585,23 @@ impl ListPainter {
         // Stay on whole pixels, or the text would shimmer while it moves.
         let top = (row.top * canvas.scale).round() / canvas.scale;
         let text_top = top + (ROW_HEIGHT - LINE_HEIGHT) / 2.0;
-        let (mut color, mut back) = (TEXT, BACKGROUND);
-        if row.is_playing {
-            back = PLAYING;
-        } else if pointed.is_some() || row.is_selected || row.is_dragged {
-            back = RAISED;
-        }
+        let glow = self.glow.get(&row.item).copied().unwrap_or_default();
+        let light = if row.is_dragged || (row.is_selected && !row.is_playing) {
+            1.0
+        } else {
+            glow.row
+        };
+        let back = if row.is_playing {
+            PLAYING
+        } else {
+            mix(BACKGROUND, RAISED, light)
+        };
         canvas.fill(area(LEFT, top, ROOM, ROW_HEIGHT), fade(back, solid))?;
 
         match row.item {
             Item::Playlist(index) => {
-                let color = fade(color, solid);
-                self.draw_playlist(canvas, index, row.is_inside, top, color, solid)?;
+                let is_pointed = pointed.is_some();
+                self.draw_playlist(canvas, index, row.is_inside, top, solid, is_pointed)?;
             }
             Item::Folder(index) => {
                 if let Some(folder) = self.folders.get(&index) {
@@ -502,29 +646,24 @@ impl ListPainter {
             } else {
                 canvas.draw_outline(tick, fade(OUTLINE, solid))?;
             }
-        } else if matches!(row.item, Item::Playlist(_))
-            && !row.is_dragged
-            && row.is_playing
-            && pointed.is_none()
-        {
+        } else if matches!(row.item, Item::Playlist(_)) && !row.is_dragged {
             // The mouse swaps the wave for the play button.
-            let left = WAVE_LEFT - WAVE_GAP;
-            canvas.fill(area(left, top, RIGHT - left, ROW_HEIGHT), fade(back, solid))?;
-            let middle = top + ROW_HEIGHT / 2.0;
-            self.wave
-                .draw(canvas, WAVE_LEFT, middle, fade(TEXT, solid))?;
-        } else if matches!(row.item, Item::Playlist(_))
-            && !row.is_dragged
-            && (pointed.is_some() || row.is_selected)
-        {
-            // It swaps its colours when the mouse is on it.
-            if pointed.is_some_and(|pointed| pointed.on_play) {
-                (color, back) = (back, color);
+            if row.is_playing && light < 1.0 {
+                let solid = solid * (1.0 - light);
+                let left = WAVE_LEFT - WAVE_GAP;
+                canvas.fill(area(left, top, RIGHT - left, ROW_HEIGHT), fade(back, solid))?;
+                let middle = top + ROW_HEIGHT / 2.0;
+                self.wave
+                    .draw(canvas, WAVE_LEFT, middle, fade(TEXT, solid))?;
             }
-            let end = area(END_LEFT, top, ROW_HEIGHT, ROW_HEIGHT);
-            canvas.fill(end, fade(back, solid))?;
-            let (left, top) = (END_LEFT + END_GAP, top + END_GAP);
-            canvas.draw_icon(PLAY_ICON, left, top, fade(color, solid))?;
+            if light > 0.0 {
+                let solid = solid * light;
+                // It swaps its colours when the mouse is on it.
+                let end = area(END_LEFT, top, ROW_HEIGHT, ROW_HEIGHT);
+                canvas.fill(end, fade(mix(back, TEXT, glow.play), solid))?;
+                let color = fade(mix(TEXT, back, glow.play), solid);
+                canvas.draw_icon(PLAY_ICON, END_LEFT + END_GAP, top + END_GAP, color)?;
+            }
         }
         // Last, so that the play button doesn't cover them.
         if row.is_playing {
@@ -541,8 +680,8 @@ impl ListPainter {
         index: usize,
         is_inside: bool,
         top: f32,
-        color: D2D1_COLOR_F,
         solid: f32,
+        is_pointed: bool,
     ) -> Result<()> {
         let left = if is_inside { LEFT + INDENT } else { LEFT };
         let cover_top = top + (ROW_HEIGHT - COVER_SIZE) / 2.0;
@@ -551,11 +690,37 @@ impl ListPainter {
             Some(cover) => canvas.draw_bitmap(cover, square, solid),
             None => canvas.draw_outline(square, fade(OUTLINE, solid))?,
         }
+        let color = fade(TEXT, solid);
+        let left = left + EDGE + COVER_SIZE + COVER_GAP;
+        let text_top = top + (ROW_HEIGHT - LINE_HEIGHT) / 2.0;
+        let pointed = (self.pointed_name.as_ref()).filter(|name| is_pointed && name.key.1 == index);
+        if let Some(name) = pointed
+            && let Some(full) = &name.full
+            && name.scroll > 0.0
+        {
+            // A second copy follows the first, so it runs smoothly back round.
+            let room = area(left, top, pointed_room(is_inside), ROW_HEIGHT);
+            let start = left - name.scroll;
+            return canvas.inside(room, || {
+                canvas.draw_paragraph(full, start, text_top, color)?;
+                canvas.draw_paragraph(full, start + full.width + SCROLL_GAP, text_top, color)
+            });
+        }
         if let Some(name) = self.names.get(&(index, name_room(is_inside) as u32)) {
-            let text_top = top + (ROW_HEIGHT - LINE_HEIGHT) / 2.0;
-            canvas.draw_paragraph(name, left + EDGE + COVER_SIZE + COVER_GAP, text_top, color)?;
+            canvas.draw_paragraph(name, left, text_top, color)?;
         }
         Ok(())
+    }
+}
+
+/// How lit up a row should be with the mouse on pointed.
+fn glow_for(item: Item, pointed: Option<Pointed>) -> Glow {
+    match pointed {
+        Some(pointed) if pointed.item == item => Glow {
+            row: 1.0,
+            play: pointed.on_play as u8 as f32,
+        },
+        _ => Glow::default(),
     }
 }
 
@@ -580,6 +745,19 @@ fn name_room(is_inside: bool) -> f32 {
     };
     let indent = if is_inside { INDENT } else { 0.0 };
     ROOM - indent - EDGE - COVER_SIZE - COVER_GAP - end
+}
+
+/// The same while the mouse is on it, as the play button takes up the end then.
+fn pointed_room(is_inside: bool) -> f32 {
+    let indent = if is_inside { INDENT } else { 0.0 };
+    ROOM - indent - EDGE - COVER_SIZE - COVER_GAP - ROW_HEIGHT
+}
+
+/// How far a long name has scrolled, this long after the mouse got there. It rests,
+/// goes all the way round, and then does that again.
+fn name_scroll(seconds: f32, distance: f32) -> f32 {
+    let round = NAME_REST + distance / NAME_SPEED;
+    (seconds % round - NAME_REST).max(0.0) * NAME_SPEED
 }
 
 fn message_space(message: &Paragraph) -> D2D_RECT_F {
@@ -635,6 +813,48 @@ fn prepare_words(canvas: &Canvas) -> Result<Words> {
         main_button: main_button.map(row).transpose()?,
         back: maybe(page != Page::List, "Back")?,
         delete: maybe(matches!(page, Page::EditFolder(_)), delete)?,
+        open: maybe(matches!(page, Page::Move(_)), LINK_WORDS)?,
         message: message.transpose()?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_light_up_and_go_dark_again() {
+        let mut list = ListPainter::default();
+        let on = |index, on_play| {
+            Some(Pointed {
+                item: Item::Playlist(index),
+                on_play,
+            })
+        };
+        assert!(!list.is_fading(None) && list.is_fading(on(1, false)));
+        list.fade_rows(on(1, true), ROW_SECONDS / 2.0);
+        let half = Glow {
+            row: 0.5,
+            play: 0.5,
+        };
+        assert_eq!(list.glow[&Item::Playlist(1)], half);
+        list.fade_rows(on(1, true), 9.0);
+        assert!(!list.is_fading(on(1, true)) && list.is_fading(on(1, false)));
+        // On to the next one, and then away.
+        list.fade_rows(on(2, false), 9.0);
+        assert!(!list.is_fading(on(2, false)) && list.is_fading(None));
+        list.fade_rows(None, 9.0);
+        assert!(!list.is_fading(None) && list.glow.is_empty());
+    }
+
+    #[test]
+    fn long_names_rest_and_go_round_again() {
+        // 80 pixels takes 2 seconds, after resting.
+        let at = |seconds| name_scroll(seconds, 80.0);
+        assert_eq!((at(0.0), at(NAME_REST)), (0.0, 0.0));
+        assert!((at(NAME_REST + 1.0) - 40.0).abs() < 0.01);
+        assert!(at(NAME_REST + 1.99) > 79.0);
+        assert_eq!(at(NAME_REST + 2.1), 0.0);
+        assert!((at(NAME_REST * 2.0 + 3.0) - 40.0).abs() < 0.01);
+    }
 }

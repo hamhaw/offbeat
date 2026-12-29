@@ -31,9 +31,20 @@ pub fn is_running() -> Result<bool> {
     }
 }
 
-/// Opens Spotify, or brings it to the front. Windows knows which app belongs to
-/// links that start with "spotify:".
+/// Opens Spotify, or brings it to the front.
 pub fn open() -> Result<()> {
-    open_link("spotify:")
+    open_at("spotify:")
+}
+
+/// Opens Spotify at an album or playlist, by Spotify's own name for it. Windows
+/// knows which app belongs to links that start with "spotify:".
+pub fn open_at(uri: &str) -> Result<()> {
+    // This came from the internet, so make sure it can't open anything else.
+    let link = if uri.starts_with("spotify:") {
+        uri
+    } else {
+        "spotify:"
+    };
+    open_link(link)
         .map_err(|error| Error::new(error.code(), "I couldn't open Spotify. Is it installed?"))
 }

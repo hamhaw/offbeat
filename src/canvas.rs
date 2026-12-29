@@ -63,7 +63,7 @@ pub const BIG_COVER_RADIUS: f32 = 8.0;
 /// Extra space after each letter, as a share of the text size.
 const LETTER_SPACING: f32 = 0.08;
 /// The space between the end of scrolling text and its next copy.
-const SCROLL_GAP: f32 = 40.0;
+pub const SCROLL_GAP: f32 = 40.0;
 const ICON_THICKNESS: f32 = 1.4;
 
 /// The size of longer text, and from one of its lines to the next.
@@ -124,6 +124,8 @@ pub struct PreparedLine {
     full: IDWriteTextLayout1,
     // How much space it has.
     room: f32,
+    /// How much of that it uses.
+    pub width: f32,
     /// How far it has to scroll to get back to where it started, or `None` if
     /// it fits.
     pub distance: Option<f32>,
@@ -500,6 +502,7 @@ impl Canvas {
             short: self.lay_out(text, size, room)?,
             full,
             room,
+            width: width.min(room),
             distance: (width > room).then_some(width + SCROLL_GAP),
         })
     }
