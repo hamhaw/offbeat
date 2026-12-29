@@ -31,6 +31,7 @@
 //   source.rs    which album and playlist the song comes from
 //   worker.rs    waits for Spotify, so the bar doesn't have to
 //   startup.rs   the "Start with Windows" setting
+//   update.rs    finds and installs new versions
 
 // Makes this a desktop app, so Windows doesn't open a terminal window for it.
 #![windows_subsystem = "windows"]
@@ -55,6 +56,7 @@ mod setup_paint;
 mod source;
 mod spotify_app;
 mod startup;
+mod update;
 mod volume;
 mod wave;
 mod window;
@@ -71,7 +73,7 @@ fn main() {
     let command = std::env::args().nth(1).unwrap_or_default();
 
     let result = match command.as_str() {
-        "" | "bar" => app::run(),
+        "" | "bar" | update::FAILED => app::run(),
         "song" => show_now_playing(),
         "watch" => watch(),
         "play" => send(Action::Play),
@@ -81,6 +83,8 @@ fn main() {
         "previous" => send(Action::Previous),
         "repeat" => send(Action::Repeat),
         "shuffle" => send(Action::Shuffle),
+        // We run this one ourselves, while Offbeat is being replaced.
+        update::INSTALL => update::help(),
         // The installer runs this one just before it removes the app.
         "tidy-up" => startup::tidy_up(),
         // `_` matches anything not listed above.

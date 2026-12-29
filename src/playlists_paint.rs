@@ -15,11 +15,12 @@ use windows::core::Result;
 
 use crate::buttons::PLAY_ICON;
 use crate::canvas::{
-    BACKGROUND, Canvas, LINE_HEIGHT, MUTED, OUTLINE, PLAYING, Paragraph, RAISED, SCROLL_GAP,
-    SMALL_COVER_RADIUS, Shape, TEXT, area, fade, mix,
+    BACKGROUND, Canvas, DOT_SIZE, LINE_HEIGHT, MUTED, OUTLINE, PLAYING, Paragraph, RAISED,
+    SCROLL_GAP, SMALL_COVER_RADIUS, Shape, TEXT, area, fade, mix,
 };
 use crate::playlists::{self, Item, LIST_TOP, Page, PageButton, ROW_HEIGHT, Row};
 use crate::source::LINK_WORDS;
+use crate::update;
 use crate::wave::{WAVE_WIDTH, Wave};
 
 // Sizes at 100% display scaling.
@@ -522,6 +523,11 @@ impl ListPainter {
                 }
                 let (left, top) = (space.left + END_GAP, space.top + END_GAP);
                 canvas.draw_icon(icon, left, top, fade(color, solid))?;
+                if button == PageButton::Settings && update::is_ready() {
+                    let left = space.right - DOT_SIZE - 2.0;
+                    let dot = area(left, space.top + 2.0, DOT_SIZE, DOT_SIZE);
+                    canvas.fill(dot, fade(color, solid))?;
+                }
             }
         }
         if let Some(label) = &words.main_button {

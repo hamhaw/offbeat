@@ -1,6 +1,6 @@
 # Offbeat's user agreement
 
-*Draft, 29 December 2026*
+*29 December 2026*
 
 This is an agreement between you and hamhaw, who makes Offbeat. By installing or using Offbeat, you agree to it. If you don't agree, please don't use Offbeat.
 

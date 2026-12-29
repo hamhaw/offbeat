@@ -250,7 +250,19 @@ fn smallest_cover(playlist: &JsonObject) -> Result<String> {
     Ok(address.to_string_lossy())
 }
 
-/// Downloads a cover. Anyone can see those, so this doesn't need a key.
+/// Asks something that anyone may know, so without a key.
+pub fn ask_openly(page: &str) -> Result<JsonObject> {
+    let page = Uri::CreateUri(&HSTRING::from(page))?;
+    let request = HttpRequestMessage::Create(&HttpMethod::Get()?, &page)?;
+    // GitHub wants to know which app is asking.
+    request.Headers()?.UserAgent()?.TryParseAdd(h!("Offbeat"))?;
+    let (status, answer) = send(&request)?;
+    check(status, &answer)?;
+    Ok(answer)
+}
+
+/// Downloads a cover, or anything else that anyone can see, so this doesn't need a
+/// key.
 pub fn download(address: &str) -> Result<Vec<u8>> {
     if !address.starts_with("https://") {
         return Err(problem("That isn't a safe address."));

@@ -783,7 +783,7 @@ impl Bar {
 }
 
 /// Checks whether a game, video or presentation is filling the screen.
-fn is_fullscreen() -> bool {
+pub fn is_fullscreen() -> bool {
     let state = unsafe { SHQueryUserNotificationState() };
     state.is_ok_and(|state| {
         [
@@ -803,6 +803,11 @@ pub fn notifier(window: HWND, message: u32) -> impl Fn() + Send + 'static {
         let window = HWND(address as *mut _);
         let _ = PostMessageW(Some(window), message, WPARAM(0), LPARAM(0));
     }
+}
+
+/// Draws the bar and panel again, if something on them has changed.
+pub fn repaint_bar() {
+    with_bar(Bar::paint);
 }
 
 /// Runs `action` on the bar, if it's open.

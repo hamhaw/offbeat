@@ -28,10 +28,13 @@ use crate::folders;
 use crate::settings;
 use crate::setup;
 use crate::startup;
-use crate::window::{close_bar, open_bar};
+use crate::update;
+use crate::window::{close_bar, open_bar, repaint_bar};
 
 /// Our own message for "the icon was clicked, so open the menu".
 const MENU_WANTED: u32 = WM_APP + 2;
+/// And for "there's something new about updates".
+pub const UPDATE_NEWS: u32 = WM_APP + 3;
 
 /// How many pieces of mouse and keyboard news to handle in one go.
 const MOST_INPUT: u32 = 100;
@@ -92,6 +95,7 @@ pub fn run() -> Result<()> {
         )?;
         show(window);
         report(startup::follow_move());
+        update::start(window);
 
         // Sleep until Windows has a message for us, such as a click, then pass
         // it to `handle_message`. This ends when you choose Quit.
@@ -272,6 +276,15 @@ extern "system" fn handle_message(
 ) -> LRESULT {
     unsafe {
         match message {
+            UPDATE_NEWS => {
+                if update::receive() {
+                    report(DestroyWindow(window)); // the same as Quit
+                } else {
+                    setup::redraw();
+                    repaint_bar();
+                }
+                LRESULT(0)
+            }
             MENU_WANTED => {
                 // The icon also tells us about mouse movement. We want clicks.
                 let mouse_event = lparam.0 as u32;

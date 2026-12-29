@@ -12,8 +12,8 @@ use windows::core::Result;
 
 use crate::buttons::{BLOCK_SIZE, Button, CLOSE_LIST_ICON, OPEN_LIST_ICON, draw_button};
 use crate::canvas::{
-    BACKGROUND, BIG_COVER_RADIUS, Canvas, DIGIT_HEIGHT, DIVIDER, LINE_HEIGHT, MUTED, OUTLINE,
-    PreparedLine, Shape, TEXT, area, fade, mix,
+    BACKGROUND, BIG_COVER_RADIUS, Canvas, DIGIT_HEIGHT, DIVIDER, DOT_SIZE, LINE_HEIGHT, MUTED,
+    OUTLINE, PreparedLine, Shape, TEXT, area, fade, mix,
 };
 use crate::media::{NowPlaying, Played};
 use crate::paint::Motion;
@@ -22,6 +22,7 @@ use crate::playlists_paint::{ListPainter, Pointed};
 use crate::setup::{self, Press};
 use crate::setup_paint::SetupPainter;
 use crate::source::{LINK_WORDS, Link};
+use crate::update;
 use crate::volume;
 use crate::window::BAR_WIDTH;
 
@@ -763,7 +764,14 @@ impl PanelPainter {
         } else {
             (OPEN_LIST_ICON, self.glow[index])
         };
-        draw_button(&self.canvas, icon, left, top, glow)
+        draw_button(&self.canvas, icon, left, top, glow)?;
+        // The settings are behind this button, so it says when there's an update.
+        if update::is_ready() && !self.side_open {
+            let corner = left + BLOCK_SIZE - DOT_SIZE / 2.0;
+            let dot = area(corner, top - DOT_SIZE / 2.0, DOT_SIZE, DOT_SIZE);
+            self.canvas.fill(dot, TEXT)?;
+        }
+        Ok(())
     }
 
     fn draw_buttons(&self) -> Result<()> {

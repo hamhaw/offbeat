@@ -1,14 +1,14 @@
 # Offbeat's privacy policy
 
-*Draft, 29 December 2026*
+*29 December 2026*
 
-**In short:** Offbeat has no server. Your information stays on your PC, and Offbeat only talks to Spotify. I can't see any of it.
+**In short:** Offbeat has no server. Your information stays on your PC. Offbeat only talks to Spotify, and to GitHub to look for updates. I can't see any of it.
 
 This policy covers everything Offbeat does with your information. hamhaw makes Offbeat and is responsible for it. Spotify isn't.
 
 ## Without connecting your account
 
-Windows tells Offbeat which song Spotify is playing, along with its cover and how far along it is. Offbeat shows that and sends it nowhere.
+Windows tells Offbeat which song Spotify is playing, along with its cover and how far along it is. Offbeat shows that and sends it nowhere. It also looks for updates, as described below.
 
 ## If you connect your Spotify account
 
@@ -30,18 +30,23 @@ You type your password on Spotify's own page. Offbeat never sees it, and doesn't
 |---|---|---|
 | Your sign-in: a key from Spotify, and the Client ID of your Spotify app | Windows Credential Manager | You disconnect |
 | Your folders: their names, and Spotify's IDs for your playlists and their order | `%APPDATA%\Offbeat` | You delete them |
-| Your settings: whether the playlists were open, whether Offbeat starts with Windows, and where you installed it | The Windows registry | You change or remove them |
+| Your settings: whether the playlists were open, whether Offbeat starts with Windows and checks for updates, and where you installed it | The Windows registry | You change or remove them |
 
 Playlist names, covers and what you've played are only kept in memory, and are gone when you quit Offbeat.
 
 Offbeat only reads your clipboard when you click **Paste ID**. If what you copied has the shape of a Client ID, it checks that with Spotify. Otherwise it ignores it.
 
+## Updates
+
+When it starts, and once a day while it's open, Offbeat asks GitHub, where I share it, what the newest version is. It also asks when you click **Check now**. GitHub can see your internet address then, like any website you visit, and that Offbeat is asking. Offbeat doesn't send your name, your Spotify account or anything about your music. You can turn off the automatic checks with **Check for updates** in the settings.
+
+Nothing is downloaded until you click **Update**. The installer then comes from GitHub too, and Offbeat deletes it from your PC afterwards.
+
 ## Who gets it
 
 - **Spotify**, as Offbeat asks it for the things above. What Spotify does with that is in [Spotify's privacy policy](https://www.spotify.com/legal/privacy-policy/).
+- **GitHub**, as described under Updates. [GitHub's privacy statement](https://docs.github.com/site-policy/privacy-policies/github-privacy-statement) says what it does with that. It also covers downloading Offbeat and opening an issue there.
 - **Nobody else.** There are no ads, no tracking and no statistics, and nothing is sent to me or sold.
-
-If you download Offbeat or open an issue on GitHub, [GitHub's privacy statement](https://docs.github.com/site-policy/privacy-policies/github-privacy-statement) covers that.
 
 ## Cookies
 

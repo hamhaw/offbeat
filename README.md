@@ -19,7 +19,7 @@ You need 64-bit Windows 11 and the [Spotify app](https://www.spotify.com/downloa
 
 **Windows may say it protected your PC.** It does that for apps that haven't paid for a certificate, and this one hasn't. If you downloaded it from this page, click **More info**, then **Run anyway**.
 
-To update, download the new `.msi` and click through it. It replaces the version you have, in the same place, and your playlist folders, settings and sign-in stay as they are.
+When there's a new version, a small dot appears on the button that opens your playlists. Open the settings there and click **Update**. Offbeat downloads it, closes for a moment and opens again. Your playlist folders, settings and sign-in stay as they are, and the download is deleted. You can also download the new `.msi` yourself and click through it.
 
 ## Set up playlists and volume
 
@@ -66,7 +66,8 @@ If a friend already has Offbeat set up, you can skip the form. They open their a
 | Move a playlist to a folder | Drag it there, or right-click it |
 | Rename or delete a folder | Right-click it |
 | Change the settings or disconnect Spotify | Click the sliders button above your playlists |
-| Do that without the panel, or quit | Click Offbeat's icon by the clock |
+| Update Offbeat | Click **Update** in the settings, when there's a new version |
+| Disconnect without the panel, or quit | Click Offbeat's icon by the clock |
 
 Folders are kept on your PC and don't change anything in Spotify. Spotify doesn't share its own folders with other apps, so you make yours here.
 
@@ -74,12 +75,12 @@ Folders are kept on your PC and don't change anything in Spotify. Spotify doesn'
 
 - **It says nothing is playing:** open the Spotify app on this PC and play a song. Offbeat can't see music that's playing in a browser.
 - **I can't find the icon by the clock:** click the small arrow there, as Windows hides new icons.
-- **Spotify doesn't accept the address:** use **Copy address** instead of typing it. It has to match exactly.
+- **Spotify doesn't accept the address:** click **Redirect URI** in step 2 to copy it, instead of typing it. It has to match exactly.
 - **A playlist won't start:** check that you have Premium. If Spotify is closed, Offbeat opens it first, which takes a moment.
 
 ## Your privacy
 
-- Offbeat only talks to Spotify. There are no ads, no tracking, and nothing is sent to me.
+- Offbeat only talks to Spotify, and to GitHub to look for updates, which you can turn off. There are no ads, no tracking, and nothing is sent to me.
 - You type your password on Spotify's page, so Offbeat never sees it.
 - Your sign-in is kept in Windows Credential Manager, and your folders in `%APPDATA%\Offbeat`. **Disconnect**, in the settings or the menu of the icon by the clock, deletes your sign-in and lets you choose whether to delete your folders too.
 

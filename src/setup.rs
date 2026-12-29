@@ -21,6 +21,7 @@ use crate::playlists;
 use crate::settings;
 use crate::source;
 use crate::startup;
+use crate::update::{self, Shown};
 use crate::volume;
 use crate::window::{ACCOUNT_NEWS, notifier};
 
@@ -77,6 +78,11 @@ pub enum Press {
     CloseSettings,
     StartWithWindows,
     RememberPlaylists,
+    CheckByItself,
+    CheckNow,
+    Update,
+    /// Shows the page about the new version.
+    WhatsNew,
     /// Asks first.
     AskToDisconnect,
     Disconnect {
@@ -156,6 +162,11 @@ thread_local! {
 /// Goes up each time a page changes.
 pub fn version() -> u32 {
     SETUP.with_borrow(|setup| setup.version)
+}
+
+/// Draws the page again, for when something else that's on it has changed.
+pub fn redraw() {
+    SETUP.with_borrow_mut(|setup| setup.version += 1);
 }
 
 pub fn parts() -> Vec<Part> {
@@ -383,6 +394,19 @@ impl Setup {
                 let changed = settings::set_remember_playlists(!settings::remembers_playlists());
                 self.message = changed.err().map_or(String::new(), |error| error.message());
             }
+            Press::CheckByItself => {
+                let starts = !settings::checks_for_updates();
+                let changed = settings::set_check_for_updates(starts);
+                self.message = changed.err().map_or(String::new(), |error| error.message());
+                if starts {
+                    update::check();
+                }
+            }
+            Press::CheckNow => update::check(),
+            Press::Update => update::install(),
+            Press::WhatsNew => {
+                thread::spawn(|| report(account::open_browser(update::NEWEST_PAGE)));
+            }
             // The function that calls this one deals with it.
             Press::Disconnect { .. } => {}
         }
@@ -460,13 +484,19 @@ impl Setup {
                         remembers,
                         Press::RememberPlaylists,
                     ),
-                    Part::Space(20.0),
-                    title("Spotify account"),
-                    Part::Space(6.0),
-                    Part::Button("Disconnect", Press::AskToDisconnect),
-                    Part::Space(20.0),
-                    Part::Link("Privacy policy", Press::OpenPolicy),
+                    Part::Space(8.0),
+                    Part::Tick(
+                        "Check for updates",
+                        settings::checks_for_updates(),
+                        Press::CheckByItself,
+                    ),
+                    Part::Space(16.0),
                 ]);
+                if self.page == Page::Connected {
+                    parts.push(Part::Button("Disconnect Spotify", Press::AskToDisconnect));
+                    parts.push(Part::Space(16.0));
+                }
+                parts.extend(update_parts());
             }
             Settings::Disconnect => {
                 parts.extend([
@@ -497,7 +527,8 @@ impl Setup {
             Settings::Main => Press::CloseSettings,
             Settings::Disconnect => Press::OpenSettings,
         };
-        parts.push(Part::Footer(Some(("Back", back)), None));
+        let policy = (page == Settings::Main).then_some(("Privacy policy", Press::OpenPolicy));
+        parts.push(Part::Footer(Some(("Back", back)), policy));
         parts
     }
 
@@ -525,7 +556,7 @@ impl Setup {
                 Part::Space(16.0),
                 title("Stays on your PC"),
                 text("Nothing is sent to us, and we never see your password. Not made by Spotify."),
-                Part::Footer(Some(("Privacy policy", Press::OpenPolicy)), None),
+                Part::Footer(Some(("Privacy", Press::OpenPolicy)), Some(open_settings())),
             ]),
             Page::Dashboard => parts.extend([
                 Part::Heading("Set up", "1/4"),
@@ -691,10 +722,63 @@ impl Setup {
                     parts.push(text("Loading your playlists"));
                 }
                 // The list has a button for this, but it isn't here yet.
-                parts.push(Part::Footer(None, Some(("Settings", Press::OpenSettings))));
+                parts.push(Part::Footer(None, Some(open_settings())));
             }
         }
         parts
+    }
+}
+
+/// The button that opens the settings, on pages without the list.
+fn open_settings() -> (&'static str, Press) {
+    let label = if update::is_ready() {
+        "Update"
+    } else {
+        "Settings"
+    };
+    (label, Press::OpenSettings)
+}
+
+/// What the settings say about updates.
+fn update_parts() -> Vec<Part> {
+    let title = |text: String| Part::Title(text);
+    let text = |text: &str| Part::Text(text.to_string());
+    let current = format!("Version {}", update::VERSION);
+    match update::shown() {
+        Shown::Nothing(message) => {
+            let mut parts = vec![title(current)];
+            if !message.is_empty() {
+                parts.push(text(&message));
+            }
+            parts.push(Part::Space(4.0));
+            parts.push(Part::Link("Check now", Press::CheckNow));
+            parts
+        }
+        Shown::Checking => vec![title(current), text("Checking for updates")],
+        Shown::Ready { version, message } => {
+            let button = if update::can_install() {
+                Part::MainButton("Update", Press::Update)
+            } else {
+                Part::MainButton("Get it", Press::WhatsNew)
+            };
+            let mut parts = vec![title(format!("Version {version} is out"))];
+            if message.is_empty() {
+                parts.push(text(&format!("You have {}.", update::VERSION)));
+            } else {
+                parts.push(text(&message));
+            }
+            parts.extend([
+                Part::Space(8.0),
+                button,
+                Part::Space(8.0),
+                Part::Link("What's new", Press::WhatsNew),
+            ]);
+            parts
+        }
+        Shown::Installing => vec![
+            title("Downloading".into()),
+            text("Offbeat closes for a moment, then opens again."),
+        ],
     }
 }
 
