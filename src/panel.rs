@@ -353,8 +353,7 @@ impl Panel {
         };
         let is_logo_moving = logo_in != self.painter.logo_in;
         if is_logo_moving {
-            self.painter.logo_in = logo_in;
-            self.painter.redraw_heading()?;
+            self.painter.slide_logo_to(logo_in)?;
         }
         let is_volume_moving = volume::glide_step(seconds);
         if is_volume_moving {

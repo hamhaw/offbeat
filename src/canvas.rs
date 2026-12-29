@@ -16,8 +16,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
-    ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -54,6 +54,11 @@ pub const PLAYING: D2D1_COLOR_F = color(0x2c2d32);
 pub const OUTLINE: D2D1_COLOR_F = color(0x6d6c69);
 // The part of the progress line that hasn't played yet.
 pub const DIVIDER: D2D1_COLOR_F = color(0x44454b);
+
+/// How round the corners of covers are, for small ones and big ones. These are
+/// Spotify's sizes. Everything else in the app has sharp corners.
+pub const SMALL_COVER_RADIUS: f32 = 4.0;
+pub const BIG_COVER_RADIUS: f32 = 8.0;
 
 /// Extra space after each letter, as a share of the text size.
 const LETTER_SPACING: f32 = 0.08;
@@ -331,27 +336,43 @@ impl Canvas {
         self.fill(area(left, top, width * share, 1.0), TEXT)
     }
 
-    /// Reads an album cover, `size` wide. `file` is the image file's bytes, or
-    /// empty if there's no cover.
-    pub fn prepare_cover(&self, file: &[u8], size: f32) -> Result<Option<ID2D1Bitmap>> {
+    /// Reads an album cover, `size` wide, and rounds its corners by `radius`.
+    /// `file` is the image file's bytes, or empty if there's no cover.
+    pub fn prepare_cover(
+        &self,
+        file: &[u8],
+        size: f32,
+        radius: f32,
+    ) -> Result<Option<ID2D1Bitmap>> {
         if file.is_empty() {
             return Ok(None);
         }
         let pixels = (size * self.scale).round() as u32;
-        cover::load(&self.target, file, pixels).map(Some)
+        let picture = cover::shrink(file, pixels, radius * self.scale)?;
+        self.bitmap(&picture, pixels).map(Some)
     }
 
-    /// Draws the album cover, or a plain square if there isn't one.
+    /// Draws a cover, or a plain shape of the same size if there isn't one. The
+    /// cover's own corners were rounded when it was loaded.
     pub fn draw_cover(
         &self,
-        cover: &Option<ID2D1Bitmap>,
+        cover: Option<&ID2D1Bitmap>,
         square: D2D_RECT_F,
-        solid: f32,
+        radius: f32,
     ) -> Result<()> {
         let Some(cover) = cover else {
-            return self.fill(square, fade(RAISED, solid));
+            let shape = D2D1_ROUNDED_RECT {
+                rect: square,
+                radiusX: radius,
+                radiusY: radius,
+            };
+            unsafe {
+                let brush = self.target.CreateSolidColorBrush(&RAISED, None)?;
+                self.target.FillRoundedRectangle(&shape, &brush);
+            }
+            return Ok(());
         };
-        self.draw_bitmap(cover, square, solid);
+        self.draw_bitmap(cover, square, 1.0);
         Ok(())
     }
 

@@ -3,6 +3,8 @@
 // The picture always has two parts: playlists on the left, and the player on the
 // right. The left one stays cut off until you slide it out.
 
+use std::cell::Cell;
+
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
@@ -10,8 +12,8 @@ use windows::core::Result;
 
 use crate::buttons::{BLOCK_SIZE, Button, CLOSE_LIST_ICON, OPEN_LIST_ICON, draw_button};
 use crate::canvas::{
-    BACKGROUND, Canvas, DIGIT_HEIGHT, DIVIDER, LINE_HEIGHT, MUTED, OUTLINE, PreparedLine, Shape,
-    TEXT, area, fade,
+    BACKGROUND, BIG_COVER_RADIUS, Canvas, DIGIT_HEIGHT, DIVIDER, LINE_HEIGHT, MUTED, OUTLINE,
+    PreparedLine, Shape, TEXT, area, fade,
 };
 use crate::media::{NowPlaying, Played};
 use crate::paint::Motion;
@@ -49,6 +51,13 @@ const HEADING_TOP: f32 = 23.0;
 /// them. It has to stay as it is: at least 21 pixels wide, with half of that
 /// empty around it, and never stretched, turned or in another colour.
 static LOGO: &[u8] = include_bytes!("../assets/spotify-icon.png");
+
+thread_local! {
+    // Whether you've seen the logo slide in. The panel forgets everything when it
+    // closes, so this is kept outside of it.
+    static LOGO_ARRIVED: Cell<bool> = const { Cell::new(false) };
+}
+
 /// This leaves a bit more than 21, as the file has a thin empty edge.
 const LOGO_SIZE: f32 = 22.0;
 const LOGO_TOP: f32 = 19.0;
@@ -167,10 +176,8 @@ impl PanelPainter {
     pub fn new(window: HWND) -> Result<PanelPainter> {
         let canvas = Canvas::new(window)?;
         Ok(PanelPainter {
-            logo: canvas.prepare_cover(LOGO, LOGO_SIZE)?,
-            // If we're already connected, it's there from the start. It only slides
-            // in when that happens while the panel is open.
-            logo_in: setup::has_answered() as u8 as f32,
+            logo: canvas.prepare_cover(LOGO, LOGO_SIZE, 0.0)?,
+            logo_in: first_logo_in(),
             cut: (SIDE_WIDTH * canvas.scale).round() as i32,
             canvas,
             cut_top: 0,
@@ -216,7 +223,9 @@ impl PanelPainter {
             cover: None,
         };
         // The cover is a square, as wide as the text.
-        let cover = self.canvas.prepare_cover(&song.cover, ROOM);
+        let cover = self
+            .canvas
+            .prepare_cover(&song.cover, ROOM, BIG_COVER_RADIUS);
         if let Ok(cover) = &cover {
             prepared.cover = cover.clone();
         }
@@ -551,8 +560,15 @@ impl PanelPainter {
         self.logo_in == 1.0 && across.contains(&x) && down.contains(&y)
     }
 
+    /// Moves Spotify's logo to here, from 0 (outside) to 1 (in its place).
+    pub fn slide_logo_to(&mut self, logo_in: f32) -> Result<()> {
+        self.logo_in = logo_in;
+        LOGO_ARRIVED.set(logo_in == 1.0);
+        self.redraw_heading()
+    }
+
     /// Draws only the heading again, for while the logo slides in or out.
-    pub fn redraw_heading(&self) -> Result<()> {
+    fn redraw_heading(&self) -> Result<()> {
         self.canvas.draw_part(HEADING_SPACE, || self.draw_heading())
     }
 
@@ -730,8 +746,8 @@ impl PanelPainter {
         Ok(())
     }
 
-    /// Draws a song's cover, title, artist and album. `offset` moves them
-    /// sideways, and `solid` fades them, from 0 (invisible) to 1.
+    /// Draws a song's cover, title, artist and album. `offset` moves the text
+    /// sideways, and `solid` fades it, from 0 (invisible) to 1.
     fn draw_details(
         &self,
         song: &Option<PreparedSong>,
@@ -743,9 +759,10 @@ impl PanelPainter {
             return Ok(());
         };
         let canvas = &self.canvas;
+        let square = area(LEFT, COVER_TOP, ROOM, ROOM);
+        canvas.draw_cover(song.cover.as_ref(), square, BIG_COVER_RADIUS)?;
         let left = LEFT + offset;
         canvas.inside(area(LEFT, 0.0, ROOM, canvas.height), || {
-            canvas.draw_cover(&song.cover, area(left, COVER_TOP, ROOM, ROOM), solid)?;
             let muted = fade(MUTED, solid);
             canvas.draw_prepared(&song.title, left, TITLE_TOP, fade(TEXT, solid), scroll)?;
             canvas.draw_prepared(&song.artist, left, ARTIST_TOP, muted, scroll)?;
@@ -769,6 +786,14 @@ impl PanelPainter {
         canvas.draw_text(&now, TEXT_SIZE, LEFT, TIMES_TOP, MUTED)?;
         canvas.draw_text_right(&end, TEXT_SIZE, RIGHT, TIMES_TOP, MUTED)
     }
+}
+
+/// Where Spotify's logo is when the panel opens. It slides in once, the first time
+/// you see the panel after we've connected, and from then on it's just there.
+fn first_logo_in() -> f32 {
+    let has_arrived = setup::has_answered() && LOGO_ARRIVED.get();
+    LOGO_ARRIVED.set(has_arrived);
+    has_arrived as u8 as f32
 }
 
 /// Checks whether this place is on the volume line. The whole edge of the panel

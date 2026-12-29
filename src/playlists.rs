@@ -86,9 +86,9 @@ enum Cover {
     Ready(Rc<Vec<u8>>),
 }
 
-/// A cover to fetch: which playlist it's for, where it is, and its size in
-/// pixels.
-type Wanted = (usize, String, u32);
+/// A cover to fetch: which playlist it's for, where it is, and its size and how
+/// round its corners are, in pixels.
+type Wanted = (usize, String, u32, f32);
 
 enum News {
     Cover(usize, Vec<u8>),
@@ -195,8 +195,9 @@ pub fn fill(playlists: Vec<Playlist>, bar: HWND) {
     let notify = notifier(bar, ACCOUNT_NEWS);
     // Ends by itself when the list goes, because `wanted` goes with it.
     thread::spawn(move || {
-        for (index, address, size) in inbox {
-            let pixels = account::download(&address).and_then(|file| cover::shrink(&file, size));
+        for (index, address, size, radius) in inbox {
+            let pixels =
+                account::download(&address).and_then(|file| cover::shrink(&file, size, radius));
             // A missing cover isn't worth a message. Its square stays plain.
             if let Ok(pixels) = pixels {
                 let _ = cover_outbox.send(News::Cover(index, pixels));
@@ -466,7 +467,7 @@ pub fn select_next(forwards: bool) {
 }
 
 /// A playlist's cover, if it's here. Asks for it if nobody has yet.
-pub fn cover(index: usize, size: u32) -> Option<Rc<Vec<u8>>> {
+pub fn cover(index: usize, size: u32, radius: f32) -> Option<Rc<Vec<u8>>> {
     LIST.with_borrow_mut(|list| {
         match &list.covers[index] {
             Cover::Ready(pixels) => return Some(pixels.clone()),
@@ -478,7 +479,7 @@ pub fn cover(index: usize, size: u32) -> Option<Rc<Vec<u8>>> {
         if let Some(wanted) = &list.wanted
             && !address.is_empty()
         {
-            let _ = wanted.send((index, address, size));
+            let _ = wanted.send((index, address, size, radius));
         }
         None
     })

@@ -14,8 +14,8 @@ use windows::core::Result;
 
 use crate::buttons::PLAY_ICON;
 use crate::canvas::{
-    BACKGROUND, Canvas, LINE_HEIGHT, MUTED, OUTLINE, PLAYING, Paragraph, RAISED, Shape, TEXT, area,
-    fade,
+    BACKGROUND, Canvas, LINE_HEIGHT, MUTED, OUTLINE, PLAYING, Paragraph, RAISED,
+    SMALL_COVER_RADIUS, Shape, TEXT, area, fade,
 };
 use crate::playlists::{self, Item, LIST_TOP, Page, PageButton, ROW_HEIGHT, Row};
 use crate::wave::{WAVE_WIDTH, Wave};
@@ -183,8 +183,9 @@ impl ListPainter {
             place.insert(canvas.prepare_row(&playlists::name(index), room)?);
         }
         let size = (COVER_SIZE * canvas.scale).round() as u32;
+        let radius = SMALL_COVER_RADIUS * canvas.scale;
         if !self.covers.contains_key(&index)
-            && let Some(pixels) = playlists::cover(index, size)
+            && let Some(pixels) = playlists::cover(index, size, radius)
         {
             self.covers.insert(index, canvas.bitmap(&pixels, size)?);
         }
