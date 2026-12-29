@@ -980,7 +980,7 @@ impl Panel {
             return self.tell_bar(PANEL_CHANGED, 0);
         }
         if let Some(button) = self.painter.page_button_at(x, y) {
-            playlists::press_button(button, self.bar);
+            playlists::press_button(button);
             // The page may be different now, with other buttons.
             self.painter.list.lit_button = self.painter.page_button_at(x, y);
             return self.tell_bar(PANEL_CHANGED, 0);

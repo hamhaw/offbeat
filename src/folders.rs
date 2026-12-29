@@ -5,17 +5,18 @@
 
 use std::fs;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use windows::Data::Json::{IJsonValue, JsonArray, JsonObject, JsonValue};
 use windows::core::{HSTRING, Interface, Result, h};
+
+/// The copy we keep of a file that we couldn't read.
+const BROKEN: &str = "folders-broken.json";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Folder {
     pub name: String,
     pub is_open: bool,
-    /// If it's copied from Spotify, Spotify's own number for it. Otherwise empty.
-    pub spotify_id: String,
     /// Which playlists are in it, by Spotify's own names for them.
     pub uris: Vec<String>,
 }
@@ -46,7 +47,7 @@ pub fn load() -> Saved {
     folders.unwrap_or_else(|error| {
         eprintln!("Couldn't read your folders: {error}");
         // Keep a copy, because the next save replaces this file.
-        let _ = fs::copy(&file, file.with_file_name("folders-broken.json"));
+        let _ = fs::copy(&file, file.with_file_name(BROKEN));
         Saved::default()
     })
 }
@@ -69,6 +70,35 @@ pub fn save(saved: &Saved) -> Result<()> {
     Ok(())
 }
 
+/// Whether there are any saved folders on this PC.
+pub fn are_saved() -> bool {
+    file().is_some_and(|file| file.exists())
+}
+
+/// Deletes your folders for good. The playlists in them stay in Spotify.
+pub fn delete() -> Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    file().map_or(Ok(()), |file| delete_files(&file))
+}
+
+fn delete_files(file: &Path) -> Result<()> {
+    let others = [file.with_extension("new"), file.with_file_name(BROKEN)];
+    for file in others.iter().map(PathBuf::as_path).chain([file]) {
+        match fs::remove_file(file) {
+            // Not being there is just as good.
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+    }
+    // This only works if it's empty, so it can't take anything else with it.
+    if let Some(home) = file.parent() {
+        let _ = fs::remove_dir(home);
+    }
+    Ok(())
+}
+
 fn file() -> Option<PathBuf> {
     let home = std::env::var_os("APPDATA")?;
     Some(PathBuf::from(home).join("Offbeat").join("folders.json"))
@@ -88,7 +118,6 @@ fn to_text(saved: &Saved) -> Result<String> {
         let item = JsonObject::new()?;
         item.SetNamedValue(h!("name"), &text(&folder.name)?)?;
         item.SetNamedValue(h!("open"), &JsonValue::CreateBooleanValue(folder.is_open)?)?;
-        item.SetNamedValue(h!("spotify"), &text(&folder.spotify_id)?)?;
         item.SetNamedValue(h!("playlists"), &list(&folder.uris)?)?;
         all.Append(&item.cast::<IJsonValue>()?)?;
     }
@@ -114,15 +143,10 @@ fn from_text(text: &str) -> Result<Saved> {
         folders.push(Folder {
             name: item.GetNamedString(h!("name"))?.to_string_lossy(),
             is_open: item.GetNamedBoolean(h!("open"))?,
-            // Files from before we could copy folders don't have this.
-            spotify_id: match item.GetNamedString(h!("spotify")) {
-                Ok(id) => id.to_string_lossy(),
-                Err(_) => String::new(),
-            },
             uris: read_list(item.GetNamedArray(h!("playlists"))?)?,
         });
     }
-    // Older files don't have this one either.
+    // Older files don't have this one.
     let loose = match whole.GetNamedArray(h!("loose")) {
         Ok(list) => read_list(list)?,
         Err(_) => Vec::new(),
@@ -139,7 +163,6 @@ mod tests {
         let folder = |name: &str, is_open, uris: &[&str]| Folder {
             name: name.to_string(),
             is_open,
-            spotify_id: "01".to_string(),
             uris: uris.iter().map(|uri| uri.to_string()).collect(),
         };
         let folders = [
@@ -153,8 +176,35 @@ mod tests {
         let text = to_text(&saved).unwrap();
         assert_eq!(from_text(&text).unwrap(), saved);
         assert!(from_text("{\"folders\":[{").is_err());
-        let older = r#"{"folders":[{"name":"Gym","open":true,"playlists":[]}]}"#;
+        // Version 0.1 also saved where a folder was copied from.
+        let older = r#"{"folders":[{"name":"Gym","open":true,"spotify":"01","playlists":[]}]}"#;
         let older = from_text(older).unwrap();
-        assert!(older.folders[0].spotify_id.is_empty() && older.loose.is_empty());
+        assert!(older.folders[0].name == "Gym" && older.loose.is_empty());
+    }
+
+    #[test]
+    fn deletes_only_its_own_files() {
+        let home = std::env::temp_dir().join(format!("offbeat-test-{}", std::process::id()));
+        fs::create_dir_all(&home).unwrap();
+        let folders = home.join("folders.json");
+        for name in [
+            "folders.json",
+            "folders.new",
+            "folders-broken.json",
+            "other.txt",
+        ] {
+            fs::write(home.join(name), "x").unwrap();
+        }
+        delete_files(&folders).unwrap();
+        let left: Vec<_> = fs::read_dir(&home)
+            .unwrap()
+            .map(|file| file.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["other.txt"]);
+
+        // Once there's nothing else, the place they were in goes too.
+        fs::remove_file(home.join("other.txt")).unwrap();
+        delete_files(&folders).unwrap();
+        assert!(!home.exists());
     }
 }

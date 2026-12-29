@@ -52,14 +52,13 @@ Click the song on your taskbar, then the list button at the top of the panel, th
 | Change Spotify's volume | Drag the line to the right of the cover, or turn the mouse wheel over it |
 | Play a playlist | Double-click it, or click the play button on its row |
 | Find a playlist | Click the filter box and type |
-| Make a folder | Click **+** above your playlists |
-| Copy your folders from Spotify | Click **+**, then **Copy Spotify folders** |
+| Make a folder | Click **+** above your playlists, type a name and tick what goes in it |
 | Change the order | Drag a playlist or folder |
 | Move a playlist to a folder | Drag it there, or right-click it |
 | Rename or delete a folder | Right-click it |
 | Start with Windows, disconnect or quit | Click Offbeat's icon by the clock |
 
-Folders are kept on your PC and don't change anything in Spotify.
+Folders are kept on your PC and don't change anything in Spotify. Spotify doesn't share its own folders with other apps, so you make yours here.
 
 ## If something's wrong
 
@@ -72,11 +71,11 @@ Folders are kept on your PC and don't change anything in Spotify.
 
 - Offbeat only talks to Spotify. There are no ads, no tracking, and nothing is sent to me.
 - You type your password on Spotify's page, so Offbeat never sees it.
-- Your sign-in is kept in Windows Credential Manager, and your folders in `%APPDATA%\Offbeat`.
+- Your sign-in is kept in Windows Credential Manager, and your folders in `%APPDATA%\Offbeat`. **Disconnect Spotify**, in the menu of the icon by the clock, deletes your sign-in and lets you choose whether to delete your folders too.
 
 ## Uninstall
 
-First choose **Disconnect Spotify** from the icon by the clock, if you want Offbeat to forget your sign-in. Then go to **Settings > Apps > Installed apps**, find Offbeat and click **Uninstall**. Your folders are kept in case you come back. To remove those too, delete `%APPDATA%\Offbeat`.
+First choose **Disconnect Spotify** from the icon by the clock, and choose whether to keep your folders. Then go to **Settings > Apps > Installed apps**, find Offbeat and click **Uninstall**. If you kept your folders, they're in `%APPDATA%\Offbeat`, which you can delete.
 
 ## Build it yourself
 

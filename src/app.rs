@@ -15,7 +15,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, KillTimer, LR_DEFAULTCOLOR, MF_CHECKED, MF_GRAYED,
+    GetForegroundWindow, GetMessageW, KillTimer, LR_DEFAULTCOLOR, MF_CHECKED, MF_GRAYED, MF_POPUP,
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_QS_INPUT, PM_REMOVE, PeekMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
     TPM_BOTTOMALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY,
@@ -24,6 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::account;
+use crate::folders;
 use crate::settings;
 use crate::setup;
 use crate::startup;
@@ -53,6 +54,7 @@ const START_WITH_WINDOWS: usize = 1;
 const QUIT: usize = 2;
 const DISCONNECT: usize = 3;
 const REMEMBER_PLAYLISTS: usize = 4;
+const DISCONNECT_AND_DELETE: usize = 5;
 
 /// Runs the app until you choose Quit.
 pub fn run() -> Result<()> {
@@ -212,8 +214,12 @@ fn open_menu(window: HWND) -> Result<()> {
         if GetForegroundWindow() == window {
             let _ = SetForegroundWindow(last_used);
         }
-        if picked == DISCONNECT {
-            report(setup::disconnect());
+        if picked == DISCONNECT || picked == DISCONNECT_AND_DELETE {
+            let disconnected = setup::disconnect();
+            if disconnected.is_ok() && picked == DISCONNECT_AND_DELETE {
+                report(folders::delete());
+            }
+            report(disconnected);
         }
         if picked == QUIT {
             DestroyWindow(window)?;
@@ -238,7 +244,18 @@ fn show_menu(window: HWND, position: POINT) -> Result<usize> {
         let label = w!("Remember open playlists");
         AppendMenuW(menu, remembers, REMEMBER_PLAYLISTS, label)?;
         if account::saved_id().is_some() {
-            AppendMenuW(menu, MF_STRING, DISCONNECT, w!("Disconnect Spotify"))?;
+            let label = w!("Disconnect Spotify");
+            if folders::are_saved() {
+                // Your folders say which playlists you have, so you choose whether
+                // they stay. This menu goes away together with the main one.
+                let choice = CreatePopupMenu()?;
+                AppendMenuW(menu, MF_POPUP, choice.0 as usize, label)?;
+                AppendMenuW(choice, MF_STRING, DISCONNECT, w!("Keep my folders"))?;
+                let delete = w!("Delete my folders too");
+                AppendMenuW(choice, MF_STRING, DISCONNECT_AND_DELETE, delete)?;
+            } else {
+                AppendMenuW(menu, MF_STRING, DISCONNECT, label)?;
+            }
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
         AppendMenuW(menu, MF_STRING, QUIT, w!("Quit"))?;

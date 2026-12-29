@@ -58,8 +58,6 @@ const FOLDER_NAME_LEFT: f32 = LEFT + EDGE + ICON_SIZE + 4.0;
 const BUTTON_HEIGHT: f32 = 28.0;
 const ADD_BUTTON: D2D_RECT_F = area(END_LEFT, 18.0, ROW_HEIGHT, ROW_HEIGHT);
 const MAIN_BUTTON: D2D_RECT_F = area(LEFT, 316.0, ROOM, BUTTON_HEIGHT);
-/// This one only shows while you make a folder, above the main button.
-const COPY_BUTTON: D2D_RECT_F = area(LEFT, 280.0, ROOM, BUTTON_HEIGHT);
 const FOOTER_TOP: f32 = 358.0;
 const BACK_BUTTON: D2D_RECT_F = area(LEFT, FOOTER_TOP - 4.0, 60.0, LINE_HEIGHT + 8.0);
 const DELETE_BUTTON: D2D_RECT_F = area(RIGHT - 90.0, FOOTER_TOP - 4.0, 90.0, LINE_HEIGHT + 8.0);
@@ -102,7 +100,6 @@ struct Words {
     has_typed: bool,
     no_matches: Option<Paragraph>,
     main_button: Option<Paragraph>,
-    copy: Option<Paragraph>,
     back: Option<Paragraph>,
     delete: Option<Paragraph>,
     message: Option<Paragraph>,
@@ -221,9 +218,6 @@ impl ListPainter {
         }
         if is_on(MAIN_BUTTON) {
             return Some(PageButton::Main);
-        }
-        if page == Page::NewFolder && is_on(COPY_BUTTON) {
-            return Some(PageButton::Copy);
         }
         if is_on(BACK_BUTTON) {
             return Some(PageButton::Back);
@@ -408,15 +402,6 @@ impl ListPainter {
                 }
             }
             draw_label(canvas, label, MAIN_BUTTON, fade(color, solid))?;
-        }
-        if let Some(label) = &words.copy {
-            let line = if is_lit(PageButton::Copy) {
-                TEXT
-            } else {
-                OUTLINE
-            };
-            canvas.draw_outline(COPY_BUTTON, fade(line, solid))?;
-            draw_label(canvas, label, COPY_BUTTON, fade(TEXT, solid))?;
         }
         if let Some(back) = &words.back {
             let color = if is_lit(PageButton::Back) {
@@ -648,7 +633,6 @@ fn prepare_words(canvas: &Canvas) -> Result<Words> {
         has_typed,
         no_matches: maybe(playlists::has_no_matches(), "No matches")?,
         main_button: main_button.map(row).transpose()?,
-        copy: maybe(page == Page::NewFolder, "Copy Spotify folders")?,
         back: maybe(page != Page::List, "Back")?,
         delete: maybe(matches!(page, Page::EditFolder(_)), delete)?,
         message: message.transpose()?,

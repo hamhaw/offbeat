@@ -5,7 +5,7 @@
 // playlists_paint.rs draws them, and folders.rs saves the folders.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -18,7 +18,6 @@ use crate::account::{self, Playlist};
 use crate::cover;
 use crate::folders::{self, Folder, Saved};
 use crate::setup;
-use crate::spotify_folders::{self, SpotifyFolder};
 use crate::window::{ACCOUNT_NEWS, notifier};
 
 // Sizes at 100% display scaling.
@@ -27,7 +26,6 @@ pub const ROW_HEIGHT: f32 = 24.0;
 const FULL_HEIGHT: f32 = 288.0;
 /// Pages with buttons at the bottom have a shorter list.
 const SHORT_HEIGHT: f32 = 216.0;
-const SHORTEST_HEIGHT: f32 = 168.0;
 
 /// How far one notch of the mouse wheel goes.
 const NOTCH: f32 = ROW_HEIGHT * 3.0;
@@ -70,8 +68,6 @@ pub enum PageButton {
     Add,
     /// The wide one under the list.
     Main,
-    /// Copies your folders from Spotify.
-    Copy,
     Back,
     Delete,
 }
@@ -92,8 +88,6 @@ type Wanted = (usize, String, u32, f32);
 
 enum News {
     Cover(usize, Vec<u8>),
-    /// The folders you have in Spotify.
-    Folders(Vec<SpotifyFolder>),
     /// Spotify needs a moment, for example because it was closed.
     Waiting,
     Started,
@@ -741,7 +735,7 @@ pub fn right_click(item: Item) {
     });
 }
 
-pub fn press_button(button: PageButton, bar: HWND) {
+pub fn press_button(button: PageButton) {
     LIST.with_borrow_mut(|list| {
         list.version += 1;
         match (button, list.page) {
@@ -751,7 +745,6 @@ pub fn press_button(button: PageButton, bar: HWND) {
                 list.ticked[playlist] = true;
             }
             (PageButton::Main, _) => list.keep_folder(),
-            (PageButton::Copy, _) => list.ask_for_folders(bar),
             (PageButton::Back, _) => list.go_to(Page::List),
             (PageButton::Delete, Page::EditFolder(index)) if list.is_deleting => {
                 list.folders.remove(index);
@@ -803,7 +796,6 @@ pub fn receive() {
             list.version += 1;
             match news {
                 News::Cover(index, pixels) => list.covers[index] = Cover::Ready(Rc::new(pixels)),
-                News::Folders(folders) => list.copy_folders(folders),
                 News::Waiting => list.message = "Waiting for Spotify...".to_string(),
                 News::Started => list.message.clear(),
                 News::Failed { ended, message } => {
@@ -1137,7 +1129,6 @@ impl List {
                 self.folders.push(Folder {
                     name: String::new(),
                     is_open: true,
-                    spotify_id: String::new(),
                     uris: Vec::new(),
                 });
                 self.folders.len() - 1
@@ -1160,81 +1151,6 @@ impl List {
                 .position(|item| *item == Item::Folder(folder));
             self.jump(place.unwrap_or(0) as f32 * ROW_HEIGHT);
         }
-    }
-
-    /// Looks for the folders you have in Spotify, without waiting for them.
-    fn ask_for_folders(&mut self, bar: HWND) {
-        let Some(outbox) = self.outbox.clone() else {
-            return;
-        };
-        self.message = "Reading Spotify's folders...".to_string();
-        let mine: Vec<String> = self.playlists.iter().map(|list| list.uri.clone()).collect();
-        let notify = notifier(bar, ACCOUNT_NEWS);
-        thread::spawn(move || {
-            let _ = outbox.send(News::Folders(spotify_folders::read(&mine)));
-            notify();
-        });
-    }
-
-    /// Makes the copied folders match the ones in Spotify. Going by Spotify's
-    /// numbers for them, this updates the ones we already have, instead of adding
-    /// them again.
-    fn copy_folders(&mut self, found: Vec<SpotifyFolder>) {
-        if found.is_empty() {
-            // Maybe we just can't read them any more, so leave everything alone.
-            self.message = "Couldn't find any folders in Spotify.".to_string();
-            return;
-        }
-        let count = found.len();
-        // If you already made one with the same name, that becomes the copy.
-        for folder in &found {
-            if self.folders.iter().any(|mine| mine.spotify_id == folder.id) {
-                continue;
-            }
-            let has_same_name = |mine: &&mut Folder| {
-                mine.spotify_id.is_empty()
-                    && mine.name.trim().to_lowercase() == folder.name.trim().to_lowercase()
-            };
-            if let Some(mine) = self.folders.iter_mut().find(has_same_name) {
-                mine.spotify_id = folder.id.clone();
-            }
-        }
-        // Drop copies of folders that Spotify no longer has.
-        self.folders.retain(|mine| {
-            mine.spotify_id.is_empty() || found.iter().any(|folder| folder.id == mine.spotify_id)
-        });
-        // Playlists that you put in a folder of your own stay there.
-        let mut taken = HashSet::new();
-        for mine in &self.folders {
-            if mine.spotify_id.is_empty() {
-                taken.extend(mine.uris.iter().cloned());
-            }
-        }
-        for mut folder in found {
-            // `insert` says whether it's new, so each playlist ends up in one folder.
-            folder.uris.retain(|uri| taken.insert(uri.clone()));
-            let mine = self
-                .folders
-                .iter_mut()
-                .find(|mine| mine.spotify_id == folder.id);
-            match mine {
-                Some(mine) => {
-                    mine.name = folder.name;
-                    mine.uris = folder.uris;
-                }
-                None => self.folders.push(Folder {
-                    name: folder.name,
-                    is_open: false,
-                    spotify_id: folder.id,
-                    uris: folder.uris,
-                }),
-            }
-        }
-        self.go_to(Page::List);
-        self.jump(0.0);
-        let folders = if count == 1 { "folder" } else { "folders" };
-        self.message = format!("Copied {count} {folders} from Spotify.");
-        self.save();
     }
 
     fn save(&mut self) {
@@ -1260,7 +1176,6 @@ impl List {
     fn height(&self) -> f32 {
         match self.page {
             Page::List => FULL_HEIGHT,
-            Page::NewFolder => SHORTEST_HEIGHT, // it has one more button
             _ => SHORT_HEIGHT,
         }
     }
@@ -1345,13 +1260,13 @@ mod tests {
     fn makes_changes_and_deletes_folders() {
         fill_with(&["A", "B", "C", "D"]);
         // A new folder with B and D in it. It can't be made without a name.
-        press_button(PageButton::Add, HWND::default());
+        press_button(PageButton::Add);
         click(P(1));
         click(P(3));
-        press_button(PageButton::Main, HWND::default());
+        press_button(PageButton::Main);
         assert!(page() == Page::NewFolder && tick_count() == 2);
         type_text("Rap");
-        press_button(PageButton::Main, HWND::default());
+        press_button(PageButton::Main);
         assert_eq!(shown(), [F(0), P(1), P(3), P(0), P(2)]);
         assert_eq!(folder(0), ("Rap".to_string(), 2, true));
         assert!(rows()[1].is_inside && !rows()[3].is_inside);
@@ -1366,7 +1281,7 @@ mod tests {
         // Move A to a second folder, made from the page for moving.
         right_click(P(0));
         assert_eq!(shown(), [F(0), Item::NoFolder]);
-        press_button(PageButton::Main, HWND::default());
+        press_button(PageButton::Main);
         assert_eq!(tick_count(), 1);
         type_text("Techno");
         assert_eq!(press_enter(), None);
@@ -1386,71 +1301,26 @@ mod tests {
         assert!(typed() == "Rap" && tick_count() == 2);
         type_text("Old rap");
         click(P(3));
-        press_button(PageButton::Main, HWND::default());
+        press_button(PageButton::Main);
         assert_eq!(folder(0), ("Old rap".to_string(), 1, false));
 
         // Deleting takes two clicks, and keeps the playlists.
         right_click(F(0));
-        press_button(PageButton::Delete, HWND::default());
+        press_button(PageButton::Delete);
         assert!(is_deleting());
-        press_button(PageButton::Delete, HWND::default());
+        press_button(PageButton::Delete);
         assert_eq!(shown(), [F(0), P(0), P(1), P(2), P(3)]);
         assert_eq!(folder(0).0, "Techno");
-    }
-
-    #[test]
-    fn copying_twice_does_not_make_duplicates() {
-        let copy = |folders: &[(&str, &str, &[&str])]| {
-            let mut found = Vec::new();
-            for (id, name, uris) in folders {
-                found.push(SpotifyFolder {
-                    id: id.to_string(),
-                    name: name.to_string(),
-                    uris: uris.iter().map(|uri| uri.to_string()).collect(),
-                });
-            }
-            LIST.with_borrow_mut(|list| list.copy_folders(found));
-        };
-        let names = || LIST.with_borrow(|list| list.folders.clone());
-        let summary = || -> Vec<(String, String)> {
-            let short = |folder: Folder| (folder.name, folder.uris.join(" "));
-            names().into_iter().map(short).collect()
-        };
-        let pair = |name: &str, uris: &str| (name.to_string(), uris.to_string());
-
-        fill_with(&["A", "B", "C", "D", "E"]);
-        // Two of your own. The first has the same name as one in Spotify.
-        for (name, playlist) in [("rap", 0), ("Mine", 4)] {
-            press_button(PageButton::Add, HWND::default());
-            type_text(name);
-            click(P(playlist));
-            press_button(PageButton::Main, HWND::default());
-        }
-        copy(&[("1", "Rap", &["0", "1"]), ("2", "Gym", &["2", "4", "1"])]);
-        let expected = [pair("Rap", "0 1"), pair("Mine", "4"), pair("Gym", "2")];
-        assert_eq!(summary(), expected);
-        assert!(page() == Page::List && message() == "Copied 2 folders from Spotify.");
-        copy(&[("1", "Rap", &["0", "1"]), ("2", "Gym", &["2", "4", "1"])]);
-        assert_eq!(summary(), expected);
-
-        // In Spotify, you rename one, move a playlist, add one and delete one.
-        copy(&[("2", "Workout", &["2", "1"]), ("3", "New", &["3"])]);
-        let expected = [pair("Mine", "4"), pair("Workout", "2 1"), pair("New", "3")];
-        assert_eq!(summary(), expected);
-
-        // If we can't find any, yours stay as they are.
-        copy(&[]);
-        assert_eq!(summary(), expected);
     }
 
     #[test]
     fn dragging_moves_a_folder() {
         fill_with(&["A", "B", "C", "D"]);
         for (name, playlists) in [("One", 0..2), ("Two", 2..3), ("Three", 3..3)] {
-            press_button(PageButton::Add, HWND::default());
+            press_button(PageButton::Add);
             type_text(name);
             playlists.for_each(|index| _ = click(P(index)));
-            press_button(PageButton::Main, HWND::default());
+            press_button(PageButton::Main);
         }
         move_by(-1000.0);
         let order = || (0..3).map(|index| folder(index).0).collect::<Vec<_>>();
@@ -1510,10 +1380,10 @@ mod tests {
     fn dragging_moves_a_playlist() {
         fill_with(&["A", "B", "C", "D", "E", "F"]);
         for (name, playlists) in [("One", 0..3), ("Two", 3..4)] {
-            press_button(PageButton::Add, HWND::default());
+            press_button(PageButton::Add);
             type_text(name);
             playlists.for_each(|index| _ = click(P(index)));
-            press_button(PageButton::Main, HWND::default());
+            press_button(PageButton::Main);
         }
         click(F(1));
         move_by(-1000.0);
