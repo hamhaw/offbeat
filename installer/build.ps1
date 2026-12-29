@@ -37,17 +37,21 @@ try {
         $env:CARGO_ENCODED_RUSTFLAGS = $before
     }
 
-    # The conditions page wants its text as RTF, so turn LICENSE into that. Its
-    # lines are joined up again, so that they fit the page.
-    $text = (Get-Content LICENSE -Raw).Replace("`r`n", "`n").Trim()
-    $parts = $text -split "\n\n" | ForEach-Object { $_.Replace("`n", ' ') }
-    $rtf = '{\rtf1\ansi{\fonttbl{\f0 Segoe UI;}}\f0\fs18 ' + ($parts -join '\par\par ') + '}'
-    Set-Content "$out\conditions.rtf" $rtf -Encoding ascii
+    # You see the user agreement and the privacy policy before installing. The
+    # licence goes under the agreement, with its lines joined up to fit the page.
+    . installer\rtf.ps1
+    $licence = (Get-Content LICENSE -Raw).Replace("`r`n", "`n").Trim()
+    $licence = $licence -replace '(?<!\n)\n(?!\n)', ' '
+    $terms = (Get-Content TERMS.md -Raw -Encoding utf8).Trim()
+    $terms = "$terms`n`n## The code's licence`n`n$licence"
+    Set-Content "$out\terms.rtf" (ConvertTo-Rtf $terms) -Encoding ascii
+    $privacy = (Get-Content PRIVACY.md -Raw -Encoding utf8).Trim()
+    Set-Content "$out\privacy.rtf" (ConvertTo-Rtf $privacy) -Encoding ascii
 
     # candle reads our description, then light packs everything into the .msi.
     & "$Wix\candle.exe" -nologo -arch x64 -ext WixUtilExtension "-dVersion=$version" `
         "-dProgram=$out\release\offbeat.exe" `
-        "-dConditions=$out\conditions.rtf" -out "$out\" installer\offbeat.wxs installer\pages.wxs
+        "-dTerms=$out\terms.rtf" "-dPrivacy=$out\privacy.rtf" -out "$out\" installer\offbeat.wxs installer\pages.wxs
     if ($LASTEXITCODE) { throw 'WiX could not read our description.' }
 
     # light also checks for mistakes. Two of its checks don't fit us:

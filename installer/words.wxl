@@ -8,5 +8,12 @@
   <String Id="VerifyReadyDlgInstallText" Overridable="yes">Click [ReadyButton] to begin. Click Back to look at the earlier pages again, or Cancel to leave everything as it is.</String>
   <String Id="VerifyReadyDlgInstall" Overridable="yes">&amp;[ReadyButton]</String>
 
+  <String Id="LicenseAgreementDlgTitle" Overridable="yes">{\WixUI_Font_Title}User agreement</String>
+  <String Id="LicenseAgreementDlgDescription" Overridable="yes">Please read this before you install Offbeat</String>
+  <String Id="LicenseAgreementDlgLicenseAcceptedCheckBox" Overridable="yes">I &amp;agree to the user agreement</String>
+  <String Id="PrivacyDlg_Title">[ProductName] Setup</String>
+  <String Id="PrivacyDlgTitle">{\WixUI_Font_Title}Privacy policy</String>
+  <String Id="PrivacyDlgDescription">What Offbeat does with your information</String>
+
   <String Id="InvalidDirDlgText" Overridable="yes">Offbeat can't go there. Choose a folder of your own on this PC, not one that needs admin rights, like Program Files.</String>
 </WixLocalization>

@@ -54,7 +54,7 @@ Offbeat doesn't use cookies, and doesn't let anyone else place them. When you co
 
 ## Disconnecting and deleting
 
-1. Click the sliders button above your playlists and choose **Disconnect**, or click Offbeat's icon by the clock and choose **Disconnect Spotify**. This deletes your sign-in straight away, and Offbeat stops asking Spotify for anything.
+1. Click the sliders button above your playlists and choose **Disconnect Spotify**, or do that from Offbeat's icon by the clock. This deletes your sign-in straight away, and Offbeat stops asking Spotify for anything.
 2. Choose whether to delete your folders too. If you keep them, only the file on your PC stays, so that they're there if you connect again.
 3. To take back the permission on Spotify's side too, remove your app on [Spotify's apps page](https://www.spotify.com/account/apps/).
 
