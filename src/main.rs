@@ -20,6 +20,7 @@
 //   setup.rs     the steps for connecting to Spotify, in the panel
 //   setup_paint.rs   draws them
 //   clipboard.rs copies and pastes text
+//   text_box.rs  what you type, with a cursor and a selection
 //   playlists.rs     your playlists, and playing one
 //   playlists_paint.rs   draws them
 //   wave.rs          the moving bars on the one that's playing
@@ -56,6 +57,7 @@ mod setup_paint;
 mod source;
 mod spotify_app;
 mod startup;
+mod text_box;
 mod update;
 mod volume;
 mod wave;

@@ -34,7 +34,7 @@ You type your password on Spotify's own page. Offbeat never sees it, and doesn't
 
 Playlist names, covers and what you've played are only kept in memory, and are gone when you quit Offbeat.
 
-Offbeat only reads your clipboard when you click **Paste ID**. If what you copied has the shape of a Client ID, it checks that with Spotify. Otherwise it ignores it.
+Offbeat only reads your clipboard when you paste something: with **Paste ID**, or with Ctrl+V in a text box. What you paste in a text box stays on your computer. With **Paste ID**, if what you copied has the shape of a Client ID, it checks that with Spotify. Otherwise it ignores it.
 
 ## Updates
 

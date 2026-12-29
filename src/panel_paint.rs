@@ -495,6 +495,17 @@ impl PanelPainter {
         self.side == 1.0 && setup::shows_list() && ListPainter::is_on_text(x, y)
     }
 
+    /// Checks whether this spot is on the folder that you're renaming.
+    pub fn is_on_name(&self, x: i32, y: i32) -> bool {
+        let place = self.on_list(x, y);
+        place.is_some_and(|(x, y)| ListPainter::is_on_name(x, y))
+    }
+
+    /// Which place in the text you're typing is closest to the mouse.
+    pub fn letter_at(&self, x: i32) -> usize {
+        self.list.letter_at(self.on_picture(x, 0).0)
+    }
+
     /// Works out which of the buttons around the list is at this spot, if any.
     pub fn page_button_at(&self, x: i32, y: i32) -> Option<PageButton> {
         if self.side < 1.0 || !setup::shows_list() {

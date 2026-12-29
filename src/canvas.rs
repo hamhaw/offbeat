@@ -21,10 +21,11 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_DEMI_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_LINE_SPACING_METHOD_UNIFORM,
-    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory5,
-    IDWriteFontCollection1, IDWriteTextFormat, IDWriteTextLayout1,
+    DWRITE_FONT_WEIGHT_DEMI_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_HIT_TEST_METRICS,
+    DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWriteCreateFactory, IDWriteFactory5, IDWriteFontCollection1, IDWriteTextFormat,
+    IDWriteTextLayout1,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -139,6 +140,25 @@ pub struct Paragraph {
     layout: IDWriteTextLayout1,
     pub width: f32,
     pub height: f32,
+}
+
+impl Paragraph {
+    /// How far to the right the cursor goes when it's in front of a letter. The
+    /// letters are counted the way Windows does: in 16-bit numbers.
+    pub fn cursor_at(&self, letter: usize) -> Result<f32> {
+        let (mut left, mut top) = (0.0, 0.0);
+        let mut found = DWRITE_HIT_TEST_METRICS::default();
+        unsafe {
+            self.layout.HitTestTextPosition(
+                letter as u32,
+                false,
+                &mut left,
+                &mut top,
+                &mut found,
+            )?;
+        }
+        Ok(left)
+    }
 }
 
 /// The picture for one window, and the tools to draw it.

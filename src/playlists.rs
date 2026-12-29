@@ -21,6 +21,7 @@ use crate::folders::{self, Folder, Saved};
 use crate::setup;
 use crate::source;
 use crate::spotify_app;
+use crate::text_box::{Step, TextBox};
 use crate::window::{ACCOUNT_NEWS, notifier};
 
 // Sizes at 100% display scaling.
@@ -40,9 +41,6 @@ const SLIDE_SPEED: f32 = 18.0;
 
 /// Spotify can still name the old playlist just after you pick another one.
 const SETTLE_TIME: Duration = Duration::from_secs(5);
-
-/// The most letters you can type in the filter, or in a folder's name.
-const LONGEST_TEXT: usize = 60;
 
 /// What the playlists' side is showing. Each page is a list of something.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -70,6 +68,10 @@ pub enum Item {
 /// The buttons around the list. Which ones there are depends on the page.
 #[derive(Clone, Copy, PartialEq)]
 pub enum PageButton {
+    /// In a folder's menu: types its name right there in the list.
+    Rename,
+    /// In a folder's menu: opens the page for changing it.
+    Edit,
     /// The plus at the top.
     Add,
     /// Next to the plus. The panel deals with this one.
@@ -108,6 +110,14 @@ enum News {
     },
 }
 
+/// The small menu that opens when you right-click a folder.
+#[derive(Clone, Copy)]
+pub struct Menu {
+    pub folder: usize,
+    /// Where the mouse was, counted from the top left of the panel.
+    pub place: (f32, f32),
+}
+
 /// Somewhere you can drop what you're dragging.
 #[derive(Clone, Copy, PartialEq)]
 enum Spot {
@@ -142,11 +152,17 @@ struct List {
     // The rows on this page, from top to bottom.
     shown: Vec<Item>,
     // What you've typed to filter the list.
-    filter: String,
+    filter: TextBox,
     // The folder you're making or changing: its name, and which playlists are
     // ticked.
-    folder_name: String,
+    folder_name: TextBox,
     ticked: Vec<bool>,
+    // The playlists that were in it when you started changing it. They're at the
+    // top of that page, where you can drag them into another order.
+    members: Vec<usize>,
+    menu: Option<Menu>,
+    // The folder you're renaming in the list. Its new name is in `folder_name`.
+    renaming: Option<usize>,
     dragged: Option<Dragged>,
     // The rows that are still sliding, and how far they are from their place.
     sliding: HashMap<Item, f32>,
@@ -191,6 +207,8 @@ pub struct Row {
     pub is_inside: bool,
     pub is_ticked: bool,
     pub is_dragged: bool,
+    /// Whether its menu is open, or you're renaming it.
+    pub is_held: bool,
 }
 
 /// Swaps in a new list, and gets ready to fetch its covers.
@@ -213,7 +231,13 @@ pub fn fill(playlists: Vec<Playlist>, bar: HWND) {
     });
     let saved = folders::load();
     LIST.with_borrow_mut(|list| {
+        // You may be renaming a folder right now, so carry on with that.
+        let count = saved.folders.len();
+        let renaming = list.renaming.filter(|folder| *folder < count);
+        let folder_name = std::mem::take(&mut list.folder_name);
         *list = List {
+            renaming,
+            folder_name,
             covers: vec![Cover::NotAsked; playlists.len()],
             ticked: vec![false; playlists.len()],
             playlists,
@@ -288,6 +312,7 @@ pub fn rows() -> Vec<Row> {
                 is_inside: is_list && has_folder && !list.is_filtered(),
                 is_ticked: list.is_ticked(item),
                 is_dragged: list.dragged.is_some() && list.lifted == Some(item),
+                is_held: list.held_folder().map(Item::Folder) == Some(item),
             });
         }
         // Rows that slide go over the ones that don't, and what you're dragging
@@ -350,13 +375,55 @@ pub fn folder(index: usize) -> (String, usize, bool) {
     })
 }
 
+/// The folder's menu, if it's open.
+pub fn menu() -> Option<Menu> {
+    LIST.with_borrow(|list| list.menu)
+}
+
+/// Closes the folder's menu. Says whether it was open.
+pub fn close_menu() -> bool {
+    LIST.with_borrow_mut(|list| {
+        let was_open = list.menu.take().is_some();
+        if was_open {
+            list.version += 1;
+        }
+        was_open
+    })
+}
+
+/// Which folder you're renaming in the list, if any.
+pub fn renaming() -> Option<usize> {
+    LIST.with_borrow(|list| list.renaming)
+}
+
+/// What you've typed as that folder's new name.
+pub fn new_name() -> TextBox {
+    LIST.with_borrow(|list| list.folder_name.clone())
+}
+
+/// Stops renaming, and keeps the new name if `keeps`. Says whether you were.
+pub fn stop_renaming(keeps: bool) -> bool {
+    LIST.with_borrow_mut(|list| list.stop_renaming(keeps))
+}
+
+/// Where the line goes between the playlists that are in the folder you're
+/// changing and the others.
+pub fn divider() -> Option<f32> {
+    LIST.with_borrow(|list| {
+        let count = list.members.len();
+        let has_both = count > 0 && count < list.shown.len();
+        let top = LIST_TOP + count as f32 * ROW_HEIGHT - list.scroll;
+        has_both.then_some(top)
+    })
+}
+
 /// How many playlists are ticked for the folder you're making or changing.
 pub fn tick_count() -> usize {
     LIST.with_borrow(|list| list.ticked.iter().filter(|ticked| **ticked).count())
 }
 
 /// What's in this page's text box: the filter, or the folder's name.
-pub fn typed() -> String {
+pub fn typed() -> TextBox {
     LIST.with_borrow(|list| match list.page {
         Page::List => list.filter.clone(),
         _ => list.folder_name.clone(),
@@ -373,26 +440,33 @@ pub fn is_deleting() -> bool {
     LIST.with_borrow(|list| list.is_deleting)
 }
 
-/// Adds a letter to the text box.
-pub fn type_letter(letter: char) {
+/// Changes the text box you're typing in, or moves its cursor.
+pub fn edit_text(change: impl FnOnce(&mut TextBox)) {
     LIST.with_borrow_mut(|list| {
         let text = list.text_box();
-        // A space at the start wouldn't show, and does nothing useful.
-        let is_useless = text.is_empty() && letter.is_whitespace();
-        if !is_useless && text.chars().count() < LONGEST_TEXT {
-            text.push(letter);
+        let before = text.text();
+        change(text);
+        if text.text() == before {
+            list.version += 1; // only the cursor moved
+        } else {
             list.has_typed();
         }
     });
 }
 
-/// Removes the last letter from the text box.
-pub fn delete_letter() {
-    LIST.with_borrow_mut(|list| {
-        if list.text_box().pop().is_some() {
-            list.has_typed();
-        }
-    });
+/// Puts text at the cursor.
+pub fn insert(text: &str) {
+    edit_text(|text_box| text_box.insert(text));
+}
+
+/// Deletes the selection, or everything from the cursor to this step.
+pub fn delete(step: Step) {
+    edit_text(|text| text.delete(step));
+}
+
+/// What you've selected in the text box you're typing in.
+pub fn selected_text() -> String {
+    LIST.with_borrow_mut(|list| list.text_box().selected_text())
 }
 
 /// Empties the text box. Says whether there was anything in it.
@@ -401,7 +475,7 @@ pub fn clear_text() -> bool {
         let text = list.text_box();
         let had_text = !text.is_empty();
         if had_text {
-            text.clear();
+            *text = TextBox::default();
             list.has_typed();
         }
         had_text
@@ -411,6 +485,8 @@ pub fn clear_text() -> bool {
 /// Goes back to the whole list, without a filter.
 pub fn start_over() {
     stop_dragging();
+    close_menu();
+    stop_renaming(true);
     LIST.with_borrow_mut(|list| list.sliding.clear());
     go_back();
     clear_text();
@@ -431,6 +507,9 @@ pub fn go_back() -> bool {
 /// back which one.
 pub fn press_enter() -> Option<usize> {
     LIST.with_borrow_mut(|list| {
+        if list.stop_renaming(true) {
+            return None;
+        }
         if list.page != Page::List {
             list.keep_folder();
             return None;
@@ -450,7 +529,7 @@ pub fn press_enter() -> Option<usize> {
 /// Selects the next row, or the one before, and scrolls to it if needed.
 pub fn select_next(forwards: bool) {
     LIST.with_borrow_mut(|list| {
-        if list.page != Page::List || list.shown.is_empty() {
+        if list.page != Page::List || list.shown.is_empty() || list.renaming.is_some() {
             return;
         }
         let last = list.shown.len() - 1;
@@ -579,10 +658,16 @@ pub fn click(item: Item) -> bool {
     })
 }
 
-/// Whether you can drag this row. A filtered list has no order of its own.
+/// Whether you can drag this row. A filtered list has no order of its own. While you
+/// change a folder, only the playlists that are in it have one.
 pub fn can_drag(item: Item) -> bool {
     LIST.with_borrow(|list| {
-        list.page == Page::List && !list.is_filtered() && list.shown.contains(&item)
+        if let Page::EditFolder(_) = list.page {
+            let is_member = |index: &usize| Item::Playlist(*index) == item;
+            return list.members.len() > 1 && list.members.iter().any(is_member);
+        }
+        let is_busy = list.is_filtered() || list.held_folder().is_some();
+        list.page == Page::List && !is_busy && list.shown.contains(&item)
     })
 }
 
@@ -604,7 +689,10 @@ pub fn lift(item: Item, y: f32) {
             }
             Item::Playlist(index) => {
                 let folder = list.folder_of(index);
-                let others = list.playlists_in(folder);
+                let others = match list.page {
+                    Page::EditFolder(_) => list.members.clone(),
+                    _ => list.playlists_in(folder),
+                };
                 let place = others.iter().position(|other| *other == index);
                 Spot::Playlist(folder, place.unwrap_or(0))
             }
@@ -672,10 +760,14 @@ pub fn drop_dragged() {
     LIST.with_borrow_mut(|list| {
         let mut before = list.tops();
         let order = list.folder_order();
+        let members = list.members_now();
         let Some(dragged) = list.dragged.take() else {
             return;
         };
+        let is_form = list.page != Page::List;
         match (dragged.item, dragged.spot) {
+            // This only counts once you click Save.
+            _ if is_form => list.members = members,
             (Item::Folder(old), Spot::Folder(new)) => {
                 let folder = list.folders.remove(old);
                 list.folders.insert(new, folder);
@@ -699,7 +791,7 @@ pub fn drop_dragged() {
         }
         list.lay_out();
         list.slide_from(before);
-        if dragged.spot != dragged.from {
+        if dragged.spot != dragged.from && !is_form {
             list.save();
         }
     });
@@ -734,15 +826,19 @@ pub fn slide_step(seconds: f32) -> bool {
     })
 }
 
-/// Right-clicking a playlist lets you move it, and a folder lets you change it.
-pub fn right_click(item: Item) {
+/// Right-clicking a playlist lets you move it, and a folder opens its menu at
+/// `place`.
+pub fn right_click(item: Item, place: (f32, f32)) {
     LIST.with_borrow_mut(|list| {
         if list.page != Page::List {
             return;
         }
         match item {
             Item::Playlist(index) => list.go_to(Page::Move(index)),
-            Item::Folder(index) => list.go_to(Page::EditFolder(index)),
+            Item::Folder(folder) => {
+                list.menu = Some(Menu { folder, place });
+                list.version += 1;
+            }
             Item::NoFolder => {}
         }
     });
@@ -751,7 +847,21 @@ pub fn right_click(item: Item) {
 pub fn press_button(button: PageButton) {
     LIST.with_borrow_mut(|list| {
         list.version += 1;
+        let menu = list.menu.take();
         match (button, list.page) {
+            (PageButton::Rename, _) => {
+                if let Some(Menu { folder, .. }) = menu {
+                    // Select it all, so that you can type a new one straight away.
+                    list.folder_name = TextBox::new(&list.folders[folder].name);
+                    list.folder_name.select_all();
+                    list.renaming = Some(folder);
+                }
+            }
+            (PageButton::Edit, _) => {
+                if let Some(Menu { folder, .. }) = menu {
+                    list.go_to(Page::EditFolder(folder));
+                }
+            }
             (PageButton::Add, _) => list.go_to(Page::NewFolder),
             (PageButton::Main, Page::Move(playlist)) => {
                 list.go_to(Page::NewFolder);
@@ -867,15 +977,18 @@ impl List {
             self.list_scroll = self.scroll;
         }
         self.page = page;
+        self.menu = None;
+        self.members.clear();
         self.is_deleting = false;
         self.message.clear();
         self.clicked = None;
         if page == Page::NewFolder {
-            self.folder_name.clear();
+            self.folder_name = TextBox::default();
             self.ticked.fill(false);
         }
         if let Page::EditFolder(folder) = page {
-            self.folder_name = self.folders[folder].name.clone();
+            self.folder_name = TextBox::new(&self.folders[folder].name);
+            self.members = self.playlists_in(Some(folder));
             for index in 0..self.playlists.len() {
                 self.ticked[index] = self.folder_of(index) == Some(folder);
             }
@@ -905,7 +1018,7 @@ impl List {
         match self.page {
             Page::List if self.is_filtered() => {
                 // This looks inside closed folders too.
-                let wanted = self.filter.trim_end().to_lowercase();
+                let wanted = self.filter.text().trim_end().to_lowercase();
                 for index in playlists {
                     let name = shown_name(&self.playlists[index]).to_lowercase();
                     if name.contains(&wanted) {
@@ -943,12 +1056,50 @@ impl List {
                 shown.push(Item::NoFolder);
             }
             Page::NewFolder | Page::EditFolder(_) => {
-                shown.extend(playlists.map(Item::Playlist));
+                // The ones that are in it go first, in their own order.
+                let members = self.members_now();
+                let others = playlists.filter(|index| !members.contains(index));
+                shown.extend(others.map(Item::Playlist));
+                shown.splice(0..0, members.iter().copied().map(Item::Playlist));
             }
         }
         self.shown = shown;
         // The list may be shorter now.
         self.jump(self.scroll);
+    }
+
+    /// The folder whose menu is open, or that you're renaming.
+    fn held_folder(&self) -> Option<usize> {
+        self.renaming.or(self.menu.map(|menu| menu.folder))
+    }
+
+    fn stop_renaming(&mut self, keeps: bool) -> bool {
+        let Some(folder) = self.renaming.take() else {
+            return false;
+        };
+        self.version += 1;
+        let name = std::mem::take(&mut self.folder_name).text();
+        let name = name.trim().to_string();
+        // Without a new name, it keeps the old one.
+        if keeps && !name.is_empty() && name != self.folders[folder].name {
+            self.folders[folder].name = name;
+            self.save();
+        }
+        true
+    }
+
+    /// The playlists in the folder you're changing, with the one you're dragging
+    /// already in its new place.
+    fn members_now(&self) -> Vec<usize> {
+        let mut members = self.members.clone();
+        if let Some(dragged) = &self.dragged
+            && let (Item::Playlist(index), Spot::Playlist(_, place)) = (dragged.item, dragged.spot)
+            && members.contains(&index)
+        {
+            members.retain(|other| *other != index);
+            members.insert(place, index);
+        }
+        members
     }
 
     /// The numbers of the folders, from top to bottom.
@@ -1003,6 +1154,12 @@ impl List {
         let Some(dragged) = &self.dragged else {
             return Vec::new();
         };
+        if let Page::EditFolder(folder) = self.page {
+            let places = 0..self.members.len();
+            return places
+                .map(|place| (Spot::Playlist(Some(folder), place), place as f32))
+                .collect();
+        }
         let is_folder = matches!(dragged.item, Item::Folder(_));
         let mut spots = Vec::new();
         let mut row = 0;
@@ -1076,9 +1233,9 @@ impl List {
         }
     }
 
-    fn text_box(&mut self) -> &mut String {
+    fn text_box(&mut self) -> &mut TextBox {
         match self.page {
-            Page::List => &mut self.filter,
+            Page::List if self.renaming.is_none() => &mut self.filter,
             _ => &mut self.folder_name,
         }
     }
@@ -1086,7 +1243,7 @@ impl List {
     /// Shows what matches, after the text box has changed.
     fn has_typed(&mut self) {
         self.version += 1;
-        if self.page != Page::List {
+        if self.page != Page::List || self.renaming.is_some() {
             return;
         }
         self.arrange();
@@ -1163,7 +1320,7 @@ impl List {
 
     /// Makes the new folder, or changes the old one, to match the name and ticks.
     fn keep_folder(&mut self) {
-        let name = self.folder_name.trim().to_string();
+        let name = self.folder_name.text().trim().to_string();
         if name.is_empty() {
             return; // it needs a name first
         }
@@ -1186,6 +1343,12 @@ impl List {
                 self.put_in(index, self.ticked[index].then_some(folder));
             }
         }
+        // Use the order you dragged them into. New ones stay at the end.
+        let order: Vec<&String> = (self.members.iter())
+            .map(|index| &self.playlists[*index].uri)
+            .collect();
+        let place = |uri: &String| order.iter().position(|other| *other == uri);
+        (self.folders[folder].uris).sort_by_key(|uri| place(uri).unwrap_or(usize::MAX));
         self.save();
         self.go_to(Page::List);
         if is_new && !self.is_filtered() {
@@ -1266,9 +1429,13 @@ mod tests {
         rows().iter().map(|row| row.item).collect()
     }
 
+    fn right_click(item: Item) {
+        super::right_click(item, (0.0, 0.0));
+    }
+
     fn type_text(text: &str) {
         clear_text();
-        text.chars().for_each(type_letter);
+        insert(text);
     }
 
     #[test]
@@ -1289,7 +1456,7 @@ mod tests {
         assert_eq!(press_enter(), Some(1));
         assert_eq!(row_at(LIST_TOP + ROW_HEIGHT * 1.5), Some(P(5)));
         assert_eq!(search("good t"), [P(1)]);
-        delete_letter();
+        delete(Step::Left);
         assert_eq!(shown(), [P(1), P(5)]); // the space at the end doesn't matter
         assert_eq!(search("éTÉ"), [P(3)]);
         assert_eq!(search("🌊"), [P(4)]);
@@ -1343,7 +1510,8 @@ mod tests {
 
         // Rename the first one and take D out of it.
         right_click(F(0));
-        assert!(typed() == "Rap" && tick_count() == 2);
+        press_button(PageButton::Edit);
+        assert!(typed().text() == "Rap" && tick_count() == 2);
         type_text("Old rap");
         click(P(3));
         press_button(PageButton::Main);
@@ -1351,11 +1519,90 @@ mod tests {
 
         // Deleting takes two clicks, and keeps the playlists.
         right_click(F(0));
+        press_button(PageButton::Edit);
         press_button(PageButton::Delete);
         assert!(is_deleting());
         press_button(PageButton::Delete);
         assert_eq!(shown(), [F(0), P(0), P(1), P(2), P(3)]);
         assert_eq!(folder(0).0, "Techno");
+    }
+
+    #[test]
+    fn renames_a_folder_in_the_list() {
+        fill_with(&["A", "B"]);
+        press_button(PageButton::Add);
+        type_text("Rap");
+        press_button(PageButton::Main);
+        let start = || {
+            right_click(F(0));
+            assert!(menu().is_some() && rows()[0].is_held && !can_drag(F(0)));
+            press_button(PageButton::Rename);
+            assert!(menu().is_none() && renaming() == Some(0));
+            assert_eq!(selected_text(), "Rap");
+        };
+        let name = || folder(0).0;
+
+        // Escape leaves the name alone, and so does an empty name.
+        start();
+        insert("s");
+        assert!(stop_renaming(false) && !stop_renaming(false));
+        assert!(name() == "Rap" && typed().is_empty());
+        start();
+        clear_text();
+        assert_eq!((press_enter(), name()), (None, "Rap".to_string()));
+
+        // Enter keeps it. None of this touches the filter.
+        start();
+        edit_text(|text| text.step(Step::End, false));
+        insert("s ");
+        assert!(typed().is_empty() && shown().len() == 3);
+        assert_eq!((press_enter(), renaming()), (None, None));
+        assert_eq!(name(), "Raps");
+
+        // The menu closes without doing anything.
+        right_click(F(0));
+        assert!(close_menu() && !close_menu() && !rows()[0].is_held);
+    }
+
+    #[test]
+    fn changing_a_folder_can_reorder_it() {
+        fill_with(&["A", "B", "C", "D"]);
+        press_button(PageButton::Add);
+        type_text("Rap");
+        click(P(1));
+        click(P(3));
+        press_button(PageButton::Main);
+        let edit = || {
+            right_click(F(0));
+            press_button(PageButton::Edit);
+        };
+        let height = |row: f32| LIST_TOP + ROW_HEIGHT * row;
+        let drag_to = |from: usize, to: f32| {
+            lift(shown()[from], height(from as f32 + 0.5));
+            drag(height(to + 0.5));
+            drop_dragged();
+            while slide_step(0.003) {}
+        };
+
+        // The ones in it are at the top, and only those can move.
+        edit();
+        assert_eq!(shown(), [P(1), P(3), P(0), P(2)]);
+        assert_eq!(divider(), Some(height(2.0)));
+        assert!(can_drag(P(3)) && !can_drag(P(0)));
+        drag_to(0, 9.0);
+        assert_eq!(shown(), [P(3), P(1), P(0), P(2)]);
+
+        // Going back without saving changes nothing.
+        go_back();
+        assert_eq!(shown(), [F(0), P(1), P(3), P(0), P(2)]);
+
+        // Saving keeps the order, and puts new ones at the end.
+        edit();
+        drag_to(1, 0.0);
+        click(P(0));
+        press_button(PageButton::Main);
+        assert_eq!(shown(), [F(0), P(3), P(1), P(0), P(2)]);
+        assert_eq!(divider(), None);
     }
 
     #[test]

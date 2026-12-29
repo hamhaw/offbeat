@@ -1,5 +1,5 @@
 // Copies text to the clipboard, and reads it back. The app only does either one
-// when you click a button for it.
+// when you click a button or press Ctrl+C, X or V for it.
 
 use std::thread;
 use std::time::Duration;
@@ -43,7 +43,7 @@ pub fn paste() -> Result<String> {
         let Ok(found) = GetClipboardData(CF_UNICODETEXT.0 as u32) else {
             return Err(Error::new(
                 E_FAIL,
-                "There's no text to paste. Copy the ID first.",
+                "There's no text to paste. Copy some first.",
             ));
         };
         let memory = HGLOBAL(found.0);

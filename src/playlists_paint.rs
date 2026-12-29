@@ -15,11 +15,12 @@ use windows::core::Result;
 
 use crate::buttons::PLAY_ICON;
 use crate::canvas::{
-    BACKGROUND, Canvas, DOT_SIZE, LINE_HEIGHT, MUTED, OUTLINE, PLAYING, Paragraph, RAISED,
+    BACKGROUND, Canvas, DIVIDER, DOT_SIZE, LINE_HEIGHT, MUTED, OUTLINE, PLAYING, Paragraph, RAISED,
     SCROLL_GAP, SMALL_COVER_RADIUS, Shape, TEXT, area, fade, mix,
 };
-use crate::playlists::{self, Item, LIST_TOP, Page, PageButton, ROW_HEIGHT, Row};
+use crate::playlists::{self, Item, LIST_TOP, Menu, Page, PageButton, ROW_HEIGHT, Row};
 use crate::source::LINK_WORDS;
+use crate::text_box::TextBox;
 use crate::update;
 use crate::wave::{WAVE_WIDTH, Wave};
 
@@ -35,8 +36,6 @@ const TEXT_TOP: f32 = 57.0;
 const TEXT_LINE_TOP: f32 = 79.0;
 /// Where you can click it, which is a little more than what you see.
 const TEXT_BOX: Range<f32> = 50.0..84.0;
-/// How many letters fit in it. For a longer text, we show its end.
-const TEXT_LETTERS: usize = 21;
 /// Where the playlist goes that you're moving, in place of the text box.
 const MOVING_TOP: f32 = 52.0;
 
@@ -103,6 +102,13 @@ const ROW_SECONDS: f32 = 0.15;
 /// The space around the text of a message.
 const MESSAGE_GAP: f32 = 7.0;
 
+// A folder's menu: two choices, as tall as rows, with a thin edge around them.
+const MENU_WIDTH: f32 = 126.0;
+const MENU_EDGE: f32 = 4.0;
+const MENU_HEIGHT: f32 = ROW_HEIGHT * 2.0 + MENU_EDGE * 2.0;
+/// From the edge of a choice to its words.
+const MENU_INDENT: f32 = 8.0;
+
 /// What the mouse is on: a row, and maybe its play button.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Pointed {
@@ -110,20 +116,36 @@ pub struct Pointed {
     pub on_play: bool,
 }
 
+/// A text box, ready to draw.
+struct Field {
+    text: Paragraph,
+    // Where the cursor goes for each place it can be, counted from the start of
+    // the text.
+    places: Vec<f32>,
+    cursor: usize,
+    selection: Range<usize>,
+    // How much of a long text is hidden on the left.
+    scroll: f32,
+}
+
 /// The texts around the list, which change along with the page.
 struct Words {
     heading: Paragraph,
     /// How many playlists are ticked.
     count: Option<Paragraph>,
-    /// What you've typed, or what shows when you haven't.
-    typed: Paragraph,
-    has_typed: bool,
+    /// What you've typed, and what shows when you haven't.
+    typed: Field,
+    hint: Paragraph,
+    /// The new name of the folder you're renaming.
+    new_name: Option<Field>,
     no_matches: Option<Paragraph>,
     main_button: Option<Paragraph>,
     back: Option<Paragraph>,
     delete: Option<Paragraph>,
     open: Option<Paragraph>,
     message: Option<Paragraph>,
+    /// The choices in a folder's menu.
+    menu: Option<[(PageButton, Paragraph); 2]>,
 }
 
 /// A folder's name, how many playlists it has, and whether it's open.
@@ -193,7 +215,7 @@ impl ListPainter {
         if self.version != playlists::version() || self.words.is_none() {
             self.version = playlists::version();
             self.folders.clear();
-            self.words = Some(prepare_words(canvas)?);
+            self.words = Some(prepare_words(canvas, self.words.as_ref())?);
         }
         for row in playlists::rows() {
             match row.item {
@@ -235,8 +257,29 @@ impl ListPainter {
     /// Whether this spot is on the text box. There isn't one while you're moving
     /// a playlist.
     pub fn is_on_text(x: f32, y: f32) -> bool {
-        let has_box = !matches!(playlists::page(), Page::Move(_));
+        let has_box = !matches!(playlists::page(), Page::Move(_)) && playlists::menu().is_none();
         has_box && (LEFT..RIGHT).contains(&x) && TEXT_BOX.contains(&y)
+    }
+
+    /// Whether this spot is on the folder that you're renaming.
+    pub fn is_on_name(x: f32, y: f32) -> bool {
+        let folder = playlists::renaming().map(Item::Folder);
+        folder.is_some() && (LEFT..RIGHT).contains(&x) && playlists::row_at(y) == folder
+    }
+
+    /// Which place in the text you're typing is closest to the mouse.
+    pub fn letter_at(&self, x: f32) -> usize {
+        let Some(words) = &self.words else {
+            return 0;
+        };
+        let (field, left) = match &words.new_name {
+            Some(name) if playlists::renaming().is_some() => (name, FOLDER_NAME_LEFT),
+            _ => (&words.typed, LEFT),
+        };
+        let away = |place: &f32| (left - field.scroll + place - x).abs();
+        let places = field.places.iter().enumerate();
+        let closest = places.min_by(|one, other| away(one.1).total_cmp(&away(other.1)));
+        closest.map_or(0, |(letter, _)| letter)
     }
 
     /// Whether this spot is anywhere on the list, including its scrollbar.
@@ -247,7 +290,8 @@ impl ListPainter {
 
     /// Whether this spot is on the scrollbar, or above or below it.
     pub fn is_on_bar(x: f32, y: f32) -> bool {
-        x >= RIGHT && Self::is_on_list(x, y) && playlists::scrollbar().is_some()
+        let has_bar = playlists::scrollbar().is_some() && playlists::menu().is_none();
+        x >= RIGHT && Self::is_on_list(x, y) && has_bar
     }
 
     /// Works out which of this page's buttons is at this spot, if any.
@@ -255,6 +299,12 @@ impl ListPainter {
         let is_on = |space: D2D_RECT_F| {
             (space.left..space.right).contains(&x) && (space.top..space.bottom).contains(&y)
         };
+        // While a menu is open, only its own choices work.
+        if let Some(menu) = playlists::menu() {
+            let choices = menu_choices(menu).into_iter();
+            let mut on = choices.filter(|(_, space)| is_on(*space));
+            return on.next().map(|(button, _)| button);
+        }
         let page = playlists::page();
         if page == Page::List {
             let add = is_on(ADD_BUTTON).then_some(PageButton::Add);
@@ -276,7 +326,7 @@ impl ListPainter {
 
     /// Works out which row is at this spot, if any.
     pub fn at(&self, x: f32, y: f32) -> Option<Pointed> {
-        if x >= RIGHT {
+        if x >= RIGHT || playlists::menu().is_some() {
             return None;
         }
         // You can't click what's behind the message.
@@ -375,7 +425,9 @@ impl ListPainter {
     pub fn draw_pointed(&self, canvas: &Canvas, pointed: Option<Pointed>) -> Result<bool> {
         let has_message = (self.words.as_ref()).is_some_and(|words| words.message.is_some());
         let rows = playlists::rows();
-        if has_message || self.anchor.is_some() || rows.iter().any(|row| row.is_dragged) {
+        let has_menu = playlists::menu().is_some();
+        if has_message || has_menu || self.anchor.is_some() || rows.iter().any(|row| row.is_dragged)
+        {
             return Ok(false);
         }
         let row = pointed.and_then(|pointed| rows.into_iter().find(|row| row.item == pointed.item));
@@ -403,7 +455,9 @@ impl ListPainter {
     pub fn draw_wave(&self, canvas: &Canvas, pointed: Option<Pointed>) -> Result<bool> {
         let has_message = (self.words.as_ref()).is_some_and(|words| words.message.is_some());
         let rows = playlists::rows();
-        if has_message || self.anchor.is_some() || rows.iter().any(|row| row.is_dragged) {
+        let has_menu = playlists::menu().is_some();
+        if has_message || has_menu || self.anchor.is_some() || rows.iter().any(|row| row.is_dragged)
+        {
             return Ok(false);
         }
         let Some(row) = rows.into_iter().find(|row| row.is_playing) else {
@@ -445,7 +499,9 @@ impl ListPainter {
                 let pointed = pointed.filter(|pointed| pointed.item == row.item);
                 self.draw_row(canvas, page, &row, pointed, solid)?;
             }
-
+            if let Some(top) = playlists::divider() {
+                canvas.fill(area(LEFT, top, ROOM, 1.0), fade(DIVIDER, solid))?;
+            }
             Ok(())
         })?;
         self.draw_scrollbar(canvas, solid)?;
@@ -457,36 +513,88 @@ impl ListPainter {
             let (left, top) = (space.left + MESSAGE_GAP, space.top + MESSAGE_GAP);
             canvas.draw_paragraph(message, left, top, fade(TEXT, solid))?;
         }
+        self.draw_menu(canvas, words, solid)?;
         self.draw_anchor(canvas, solid)
     }
 
-    fn draw_text_box(&self, canvas: &Canvas, words: &Words, solid: f32) -> Result<()> {
-        // Once you've clicked, "Click to..." makes way for what you type.
-        if words.has_typed || !self.is_typing {
-            let color = if words.has_typed { TEXT } else { MUTED };
-            canvas.draw_paragraph(&words.typed, LEFT, TEXT_TOP, fade(color, solid))?;
+    fn draw_menu(&self, canvas: &Canvas, words: &Words, solid: f32) -> Result<()> {
+        let (Some(menu), Some(labels)) = (playlists::menu(), &words.menu) else {
+            return Ok(());
+        };
+        let space = menu_space(menu);
+        canvas.fill(space, fade(RAISED, solid))?;
+        canvas.draw_outline(space, fade(OUTLINE, solid))?;
+        for (button, space) in menu_choices(menu) {
+            let mut color = TEXT;
+            if self.lit_button == Some(button) {
+                canvas.fill(space, fade(TEXT, solid))?;
+                color = BACKGROUND;
+            }
+            let top = space.top + (ROW_HEIGHT - LINE_HEIGHT) / 2.0;
+            for (_, label) in labels.iter().filter(|label| label.0 == button) {
+                canvas.draw_paragraph(label, space.left + MENU_INDENT, top, fade(color, solid))?;
+            }
         }
-        let color = if self.is_typing || self.is_text_lit {
+        Ok(())
+    }
+
+    fn draw_text_box(&self, canvas: &Canvas, words: &Words, solid: f32) -> Result<()> {
+        // While you rename a folder, what you type goes there instead.
+        let is_typing = self.is_typing && playlists::renaming().is_none();
+        // Once you've clicked, "Click to..." makes way for what you type.
+        let has_typed = !words.typed.is_empty();
+        if !has_typed && !is_typing {
+            canvas.draw_paragraph(&words.hint, LEFT, TEXT_TOP, fade(MUTED, solid))?;
+        }
+        let color = if is_typing || self.is_text_lit {
             TEXT
         } else {
             OUTLINE
         };
         canvas.fill(area(LEFT, TEXT_LINE_TOP, ROOM, 1.0), fade(color, solid))?;
-        if self.is_typing && self.is_marker_on {
-            // The marker that shows where your next letter goes.
-            let width = if words.has_typed {
-                words.typed.width
-            } else {
-                0.0
-            };
-            let left = (LEFT + width).round().min(RIGHT - 1.0);
-            let marker = area(left, TEXT_TOP + 3.0, 1.0, LINE_HEIGHT - 6.0);
-            canvas.fill(marker, fade(TEXT, solid))?;
-        }
+        self.draw_field(canvas, &words.typed, LEFT, TEXT_TOP, is_typing, solid)?;
+
         if let Some(text) = &words.no_matches {
             canvas.draw_paragraph(text, LEFT, LIST_TOP + 3.0, fade(MUTED, solid))?;
         }
         Ok(())
+    }
+
+    /// Draws what's in a text box, with its cursor or selection if you're typing
+    /// there.
+    fn draw_field(
+        &self,
+        canvas: &Canvas,
+        field: &Field,
+        left: f32,
+        top: f32,
+        is_typing: bool,
+        solid: f32,
+    ) -> Result<()> {
+        let start = left - field.scroll;
+        let place = |letter: usize| (start + field.places[letter]).round();
+        canvas.inside(area(left, top, RIGHT - left, LINE_HEIGHT), || {
+            canvas.draw_paragraph(&field.text, start, top, fade(TEXT, solid))?;
+            if !is_typing {
+                return Ok(());
+            }
+            if field.selection.is_empty() {
+                if self.is_marker_on {
+                    // The marker that shows where your next letter goes.
+                    let marker = area(place(field.cursor), top + 3.0, 1.0, LINE_HEIGHT - 6.0);
+                    canvas.fill(marker, fade(TEXT, solid))?;
+                }
+                return Ok(());
+            }
+            // The selection swaps the colours.
+            let from = place(field.selection.start);
+            let width = place(field.selection.end) - from;
+            let space = area(from, top + 1.0, width, LINE_HEIGHT - 2.0);
+            canvas.fill(space, fade(TEXT, solid))?;
+            canvas.inside(space, || {
+                canvas.draw_paragraph(&field.text, start, top, fade(BACKGROUND, solid))
+            })
+        })
     }
 
     fn draw_scrollbar(&self, canvas: &Canvas, solid: f32) -> Result<()> {
@@ -535,7 +643,7 @@ impl ListPainter {
             // name first. For moving, the button is only a side step.
             let is_form = !matches!(page, Page::Move(_));
             let mut color = TEXT;
-            if is_form && words.has_typed {
+            if is_form && !words.typed.is_empty() {
                 let back = if is_lit(PageButton::Main) {
                     MUTED
                 } else {
@@ -606,7 +714,8 @@ impl ListPainter {
         let top = (row.top * canvas.scale).round() / canvas.scale;
         let text_top = top + (ROW_HEIGHT - LINE_HEIGHT) / 2.0;
         let glow = self.glow.get(&row.item).copied().unwrap_or_default();
-        let light = if row.is_dragged || (row.is_selected && !row.is_playing) {
+        let is_picked = row.is_selected && !row.is_playing;
+        let light = if row.is_dragged || row.is_held || is_picked {
             1.0
         } else {
             glow.row
@@ -627,6 +736,9 @@ impl ListPainter {
                 if let Some(folder) = self.folders.get(&index) {
                     // On the page for moving, they don't open.
                     let mut left = LEFT + EDGE;
+                    let new_name = (self.words.as_ref())
+                        .and_then(|words| words.new_name.as_ref())
+                        .filter(|_| playlists::renaming() == Some(index));
                     if page == Page::List {
                         // It's closed for as long as you drag it.
                         let icon = if folder.is_open && !row.is_dragged {
@@ -636,11 +748,20 @@ impl ListPainter {
                         };
                         canvas.draw_icon(icon, left, top + END_GAP, fade(TEXT, solid))?;
                         left = FOLDER_NAME_LEFT;
-                        let count = &folder.count;
-                        let count_left = (RIGHT - EDGE - count.width).round();
-                        canvas.draw_paragraph(count, count_left, text_top, fade(MUTED, solid))?;
+                        if let Some(name) = new_name {
+                            // The name is a text box now, with a line below it.
+                            let line = area(left, top + ROW_HEIGHT - 1.0, RIGHT - left, 1.0);
+                            canvas.fill(line, fade(TEXT, solid))?;
+                            self.draw_field(canvas, name, left, text_top, true, solid)?;
+                        } else {
+                            let count = &folder.count;
+                            let left = (RIGHT - EDGE - count.width).round();
+                            canvas.draw_paragraph(count, left, text_top, fade(MUTED, solid))?;
+                        }
                     }
-                    canvas.draw_paragraph(&folder.name, left, text_top, fade(TEXT, solid))?;
+                    if new_name.is_none() {
+                        canvas.draw_paragraph(&folder.name, left, text_top, fade(TEXT, solid))?;
+                    }
                 }
             }
             Item::NoFolder => {
@@ -648,10 +769,6 @@ impl ListPainter {
                     canvas.draw_paragraph(text, LEFT + EDGE, text_top, fade(MUTED, solid))?;
                 }
             }
-        }
-
-        if row.is_dragged {
-            canvas.draw_outline(area(LEFT, top, ROOM, ROW_HEIGHT), fade(TEXT, solid))?;
         }
 
         // The right end: a tick, or a play button.
@@ -685,7 +802,10 @@ impl ListPainter {
                 canvas.draw_icon(PLAY_ICON, END_LEFT + END_GAP, top + END_GAP, color)?;
             }
         }
-        // Last, so that the play button doesn't cover them.
+        // Last, so that the right end doesn't cover these.
+        if row.is_dragged {
+            canvas.draw_outline(area(LEFT, top, ROOM, ROW_HEIGHT), fade(TEXT, solid))?;
+        }
         if row.is_playing {
             let space = area(LEFT, top, ROOM, ROW_HEIGHT);
             canvas.draw_brackets(space, BRACKET_LENGTH, fade(TEXT, solid))?;
@@ -780,6 +900,66 @@ fn name_scroll(seconds: f32, distance: f32) -> f32 {
     (seconds % round - NAME_REST).max(0.0) * NAME_SPEED
 }
 
+fn menu_space(menu: Menu) -> D2D_RECT_F {
+    // It opens at the mouse, but never sticks out of the list.
+    let bottom = LIST_TOP + playlists::list_height();
+    let left = menu.place.0.clamp(LEFT, RIGHT - MENU_WIDTH).round();
+    let top = menu.place.1.min(bottom - MENU_HEIGHT).round();
+    area(left, top, MENU_WIDTH, MENU_HEIGHT)
+}
+
+/// The menu's choices, and where each of them is.
+fn menu_choices(menu: Menu) -> [(PageButton, D2D_RECT_F); 2] {
+    let space = menu_space(menu);
+    let (left, top) = (space.left + MENU_EDGE, space.top + MENU_EDGE);
+    let width = MENU_WIDTH - MENU_EDGE * 2.0;
+    [
+        (PageButton::Rename, area(left, top, width, ROW_HEIGHT)),
+        (
+            PageButton::Edit,
+            area(left, top + ROW_HEIGHT, width, ROW_HEIGHT),
+        ),
+    ]
+}
+
+impl Field {
+    /// `before` is what this text box looked like until now.
+    fn new(canvas: &Canvas, typed: &TextBox, room: f32, before: Option<&Field>) -> Result<Self> {
+        let letters = typed.text();
+        // Far more room than it needs, so that all of it is there.
+        let text = canvas.prepare_row(&letters, 10_000.0)?;
+        let mut places = Vec::new();
+        // We show capitals, and those can take up more letters: ß becomes SS.
+        let mut letter = 0;
+        for small in letters.chars() {
+            places.push(text.cursor_at(letter)?);
+            letter += small.to_uppercase().map(char::len_utf16).sum::<usize>();
+        }
+        places.push(text.width);
+        let cursor = typed.cursor();
+        let before = before.map_or(0.0, |before| before.scroll);
+        Ok(Self {
+            scroll: scroll_to(places[cursor], text.width, room, before),
+            text,
+            places,
+            cursor,
+            selection: typed.selection(),
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.places.len() == 1
+    }
+}
+
+/// How much to hide on the left of a text, so that its cursor is in sight. This
+/// moves it as little as possible from where it was.
+fn scroll_to(cursor: f32, width: f32, room: f32, before: f32) -> f32 {
+    let room = room - 1.0; // the cursor needs a little room too
+    let furthest = (width - room).max(0.0);
+    before.max(cursor - room).min(cursor).clamp(0.0, furthest)
+}
+
 fn message_space(message: &Paragraph) -> D2D_RECT_F {
     let height = message.height + MESSAGE_GAP * 2.0;
     let top = LIST_TOP + playlists::list_height() - height;
@@ -788,8 +968,8 @@ fn message_space(message: &Paragraph) -> D2D_RECT_F {
 
 fn prepare_folder(canvas: &Canvas, index: usize) -> Result<FolderWords> {
     let (name, count, is_open) = playlists::folder(index);
-    let count = canvas.prepare_row(&count.to_string(), ROOM)?;
     let room = RIGHT - EDGE - ROW_HEIGHT - FOLDER_NAME_LEFT;
+    let count = canvas.prepare_row(&count.to_string(), ROOM)?;
     Ok(FolderWords {
         name: canvas.prepare_row(&name, room)?,
         count,
@@ -797,10 +977,12 @@ fn prepare_folder(canvas: &Canvas, index: usize) -> Result<FolderWords> {
     })
 }
 
-fn prepare_words(canvas: &Canvas) -> Result<Words> {
+/// `before` is what they were until now.
+fn prepare_words(canvas: &Canvas, before: Option<&Words>) -> Result<Words> {
     let page = playlists::page();
     let row = |text: &str| canvas.prepare_row(text, ROOM);
     let (heading, hint, main_button) = match page {
+        Page::List if playlists::renaming().is_some() => ("Enter to save", "Click to filter", None),
         Page::List => ("Playlists", "Click to filter", None),
         Page::Move(_) => ("Move to folder", "", Some("New folder")),
         Page::NewFolder => ("New folder", "Click to name it", Some("Create")),
@@ -808,10 +990,16 @@ fn prepare_words(canvas: &Canvas) -> Result<Words> {
     };
     let is_form = matches!(page, Page::NewFolder | Page::EditFolder(_));
 
-    let typed = playlists::typed();
-    let hidden = typed.chars().count().saturating_sub(TEXT_LETTERS);
-    let end: String = typed.chars().skip(hidden).collect();
-    let has_typed = !typed.is_empty();
+    let old = before.map(|words| &words.typed);
+    let typed = Field::new(canvas, &playlists::typed(), ROOM, old)?;
+    let new_name = match playlists::renaming() {
+        Some(_) => {
+            let old = before.and_then(|words| words.new_name.as_ref());
+            let room = RIGHT - FOLDER_NAME_LEFT;
+            Some(Field::new(canvas, &playlists::new_name(), room, old)?)
+        }
+        None => None,
+    };
 
     // `transpose` turns "maybe a result" into "a result of maybe something", so
     // that `?` works on it.
@@ -824,11 +1012,20 @@ fn prepare_words(canvas: &Canvas) -> Result<Words> {
     let message = playlists::message();
     let message = (!message.is_empty())
         .then(|| canvas.prepare_paragraph(&message, ROOM - MESSAGE_GAP * 2.0, true));
+    let menu = match playlists::menu() {
+        Some(_) => Some([
+            (PageButton::Rename, row("Rename")?),
+            (PageButton::Edit, row("Edit playlists")?),
+        ]),
+        None => None,
+    };
     Ok(Words {
+        menu,
         heading: row(heading)?,
         count: maybe(is_form, &playlists::tick_count().to_string())?,
-        typed: row(if has_typed { &end } else { hint })?,
-        has_typed,
+        typed,
+        hint: row(hint)?,
+        new_name,
         no_matches: maybe(playlists::has_no_matches(), "No matches")?,
         main_button: main_button.map(row).transpose()?,
         back: maybe(page != Page::List, "Back")?,
@@ -841,6 +1038,19 @@ fn prepare_words(canvas: &Canvas) -> Result<Words> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_the_cursor_in_sight() {
+        // Everything fits, so nothing moves.
+        assert_eq!(scroll_to(50.0, 50.0, 101.0, 30.0), 0.0);
+        // At the end of a long text, back a little, and then to the start.
+        assert_eq!(scroll_to(300.0, 300.0, 101.0, 0.0), 200.0);
+        assert_eq!(scroll_to(250.0, 300.0, 101.0, 200.0), 200.0);
+        assert_eq!(scroll_to(150.0, 300.0, 101.0, 200.0), 150.0);
+        assert_eq!(scroll_to(0.0, 300.0, 101.0, 150.0), 0.0);
+        // Deleting letters brings back what was hidden.
+        assert_eq!(scroll_to(250.0, 250.0, 101.0, 200.0), 150.0);
+    }
 
     #[test]
     fn rows_light_up_and_go_dark_again() {

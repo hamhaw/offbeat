@@ -76,7 +76,8 @@ If a friend already has Offbeat set up, you can skip the form. They open their a
 | Make a folder | Click **+** above your playlists, type a name and tick what goes in it |
 | Change the order | Drag a playlist or folder |
 | Move a playlist to a folder | Drag it there, or right-click it |
-| Rename or delete a folder | Right-click it |
+| Rename a folder | Right-click it, then click **Rename**. Enter saves the new name |
+| Choose what's in a folder, change its order or delete it | Right-click it, then click **Edit playlists** |
 | Change the settings or disconnect Spotify | Click the sliders button above your playlists |
 | Update Offbeat | Click **Update** in the settings, when there's a new version |
 | Disconnect without the panel, or quit | Click Offbeat's icon by the clock |

@@ -11,7 +11,9 @@ use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_UP,
+    GetAsyncKeyState, GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY,
+    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT, VK_RIGHT,
+    VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
@@ -31,6 +33,7 @@ use windows::core::{PCWSTR, Result, w};
 
 use crate::app::{handle_waiting_input, report};
 use crate::buttons::{Button, FADE_SECONDS, fade_buttons};
+use crate::clipboard;
 use crate::media::NowPlaying;
 use crate::paint::Motion;
 use crate::panel_paint::{PANEL_BUTTONS, PANEL_HEIGHT, PANEL_WIDTH, PanelPainter};
@@ -38,6 +41,7 @@ use crate::playlists::{self, Item, Page, PageButton};
 use crate::settings;
 use crate::setup::{self, Press};
 use crate::source::{self, Link};
+use crate::text_box::Step;
 use crate::volume;
 use crate::window::{
     FADE_TIMER_MS, PANEL_CHANGED, PANEL_DRAGGED, PANEL_PRESSED, WM_MOUSELEAVE, ask_about_leaving,
@@ -52,6 +56,10 @@ const LOST_FOCUS: u32 = WM_APP + 1;
 const BACKSPACE: u16 = 8;
 const ENTER: u16 = 13;
 const CTRL_BACKSPACE: u16 = 127;
+const CTRL_A: u16 = 1;
+const CTRL_C: u16 = 3;
+const CTRL_V: u16 = 22;
+const CTRL_X: u16 = 24;
 
 // Our numbers for the timers that fade the buttons, and blink the typing marker.
 const FADE_TIMER: usize = 1;
@@ -128,6 +136,10 @@ struct Panel {
     held_row: Option<HeldRow>,
     // Whether you're dragging the volume line.
     is_turning: bool,
+    // Whether you're dragging over text to select it.
+    is_selecting: bool,
+    // When you last clicked in a text box, and at which letter.
+    text_click: Option<(Instant, usize)>,
     // Whether this click only stopped a glide, so it shouldn't do anything else.
     skip_click: bool,
     // The first half of an emoji. Windows sends those in two parts.
@@ -290,6 +302,8 @@ impl Panel {
                 glide: None,
                 held_row: None,
                 is_turning: false,
+                is_selecting: false,
+                text_click: None,
                 skip_click: false,
                 half_letter: None,
                 is_waving: false,
@@ -314,6 +328,8 @@ impl Panel {
     fn close(&mut self) -> Result<()> {
         self.is_closing = true;
         self.is_turning = false;
+        self.is_selecting = false;
+        self.keep_name()?;
         self.grip = None;
         self.stop_glide()?;
         unsafe {
@@ -467,6 +483,10 @@ impl Panel {
         if self.is_turning {
             return self.drag_volume(y);
         }
+        if self.is_selecting {
+            let letter = self.painter.letter_at(x);
+            return self.edit_text(|| playlists::edit_text(|text| text.go_to(letter, true)));
+        }
         if let Some(grip) = self.grip {
             return self.drag_bar(y, grip);
         }
@@ -530,7 +550,7 @@ impl Panel {
         }
         self.stop_glide()?;
         playlists::turn_wheel(notches);
-        if playlists::put_away_message() {
+        if playlists::put_away_message() | playlists::close_menu() {
             self.redraw_list()?;
         }
         self.animate()
@@ -581,7 +601,7 @@ impl Panel {
     /// Whether the mouse is on the text box right now.
     fn is_mouse_on_text(&self) -> bool {
         self.mouse_place()
-            .is_some_and(|(x, y)| self.painter.is_on_text(x, y))
+            .is_some_and(|(x, y)| self.painter.is_on_text(x, y) || self.painter.is_on_name(x, y))
     }
 
     /// Starts or stops sending what you type to the text box.
@@ -659,6 +679,9 @@ impl Panel {
     fn middle_down(&mut self, x: i32, y: i32) -> Result<()> {
         if self.glide.is_some() {
             return self.stop_glide();
+        }
+        if playlists::close_menu() {
+            return self.redraw_list();
         }
         let Some(place) = self.painter.on_list(x, y) else {
             return Ok(());
@@ -769,8 +792,22 @@ impl Panel {
         if self.skip_click {
             return self.stop_glide();
         }
+        // Clicking next to an open menu only closes it.
+        if playlists::menu().is_some() && self.painter.page_button_at(x, y).is_none() {
+            playlists::close_menu();
+            self.skip_click = true;
+            return self.redraw_list();
+        }
+        if self.painter.is_on_name(x, y) {
+            return self.click_text(x);
+        }
+        self.keep_name()?;
         // Clicking the text box starts typing, and anywhere else stops it.
-        self.set_typing(self.painter.is_on_text(x, y))?;
+        let on_text = self.painter.is_on_text(x, y);
+        self.set_typing(on_text)?;
+        if on_text {
+            return self.click_text(x);
+        }
         if self.hold_row(x, y) {
             return Ok(());
         }
@@ -789,6 +826,51 @@ impl Panel {
             return self.grab_bar(y);
         }
         self.drag_line(x)
+    }
+
+    /// Puts the cursor where you clicked, and selects from there while you drag.
+    /// Shift selects from where the cursor was, and a double click a whole word.
+    fn click_text(&mut self, x: i32) -> Result<()> {
+        let letter = self.painter.letter_at(x);
+        let selects = is_down(VK_SHIFT);
+        let time = unsafe { GetDoubleClickTime() } as u128;
+        let is_double = (self.text_click.take())
+            .is_some_and(|(when, last)| last == letter && when.elapsed().as_millis() < time);
+        if is_double {
+            self.skip_click = true;
+            return self.edit_text(|| playlists::edit_text(|text| text.select_word(letter)));
+        }
+        self.text_click = Some((Instant::now(), letter));
+        self.is_selecting = true;
+        unsafe { SetCapture(self.window) };
+        self.edit_text(|| playlists::edit_text(|text| text.go_to(letter, selects)))
+    }
+
+    /// Changes what you're typing, and shows that with the cursor visible.
+    fn edit_text(&mut self, change: impl FnOnce()) -> Result<()> {
+        change();
+        self.restart_blink();
+        self.redraw_list()
+    }
+
+    /// Moves the cursor in the text, or deletes to the right of it.
+    fn press_text_key(&mut self, key: VIRTUAL_KEY) -> Result<()> {
+        if !self.can_type() {
+            return Ok(());
+        }
+        let by_word = is_down(VK_CONTROL);
+        let step = match key {
+            VK_LEFT if by_word => Step::WordLeft,
+            VK_LEFT => Step::Left,
+            VK_RIGHT | VK_DELETE if by_word => Step::WordRight,
+            VK_HOME => Step::Start,
+            VK_END => Step::End,
+            _ => Step::Right,
+        };
+        self.edit_text(|| match key {
+            VK_DELETE => playlists::delete(step),
+            _ => playlists::edit_text(|text| text.step(step, is_down(VK_SHIFT))),
+        })
     }
 
     /// Takes hold of the row at this spot. Says whether there was one to drag.
@@ -859,6 +941,7 @@ impl Panel {
     /// and the volume stay where you dragged them to.
     fn cancel_drag(&mut self) -> Result<()> {
         self.is_turning = false;
+        self.is_selecting = false;
         self.grip = None;
         if self.held_row.take().is_some() {
             playlists::stop_dragging();
@@ -884,6 +967,12 @@ impl Panel {
         if is_dragging || self.grip.is_some() || self.held_row.is_some() {
             return self.cancel_drag();
         }
+        if playlists::close_menu() {
+            return self.redraw_list();
+        }
+        if playlists::stop_renaming(false) {
+            return self.set_typing(false);
+        }
         if self.painter.list.is_typing {
             // A folder's name stays, so that you don't lose it by accident.
             if playlists::page() == Page::List {
@@ -900,6 +989,14 @@ impl Panel {
         self.close()
     }
 
+    /// Keeps the name you were giving a folder in the list, if you were.
+    fn keep_name(&mut self) -> Result<()> {
+        if playlists::stop_renaming(true) {
+            self.set_typing(false)?;
+        }
+        Ok(())
+    }
+
     /// Whether the keyboard is for the text box right now.
     fn can_type(&self) -> bool {
         self.painter.list.is_typing && setup::shows_list() && !self.is_closing
@@ -913,16 +1010,32 @@ impl Panel {
         self.stop_glide()?;
         self.restart_blink();
         match code {
-            BACKSPACE => playlists::delete_letter(),
-            CTRL_BACKSPACE => {
-                playlists::clear_text();
+            BACKSPACE => playlists::delete(Step::Left),
+            CTRL_BACKSPACE => playlists::delete(Step::WordLeft),
+            CTRL_A => playlists::edit_text(|text| text.select_all()),
+            CTRL_C | CTRL_X => {
+                let selected = playlists::selected_text();
+                // With nothing selected, leave the clipboard as it is.
+                if !selected.is_empty() {
+                    clipboard::copy(&selected)?;
+                    if code == CTRL_X {
+                        playlists::delete(Step::Left);
+                    }
+                }
+            }
+            CTRL_V => {
+                // If there's no text to paste, nothing happens.
+                if let Ok(text) = clipboard::paste() {
+                    playlists::insert(&text);
+                }
             }
             ENTER => {
                 let page = playlists::page();
+                let was_renaming = playlists::renaming().is_some();
                 if let Some(index) = playlists::press_enter() {
                     playlists::play(index, self.bar);
                 }
-                if playlists::page() != page {
+                if playlists::page() != page || was_renaming {
                     return self.set_typing(false); // that text box has gone
                 }
             }
@@ -930,7 +1043,9 @@ impl Panel {
                 // Most letters come in one part, and emoji in two.
                 let parts = [self.half_letter.take(), Some(code)];
                 match char::decode_utf16(parts.into_iter().flatten()).last() {
-                    Some(Ok(letter)) if !letter.is_control() => playlists::type_letter(letter),
+                    Some(Ok(letter)) if !letter.is_control() => {
+                        playlists::insert(&letter.to_string());
+                    }
                     Some(Err(_)) => self.half_letter = Some(code),
                     _ => return Ok(()),
                 }
@@ -951,8 +1066,9 @@ impl Panel {
     }
 
     fn mouse_up(&mut self, x: i32, y: i32) -> Result<()> {
-        if self.is_turning {
+        if self.is_turning || self.is_selecting {
             self.is_turning = false;
+            self.is_selecting = false;
             return Ok(());
         }
         if self.grip.take().is_some() {
@@ -1026,6 +1142,9 @@ impl Panel {
                 setup::press(Press::OpenSettings, self.bar);
             } else {
                 playlists::press_button(button);
+                if button == PageButton::Rename {
+                    self.set_typing(true)?;
+                }
             }
             // The page may be different now, with other buttons.
             self.painter.list.lit_button = self.painter.page_button_at(x, y);
@@ -1050,7 +1169,7 @@ impl Panel {
         }
     }
 
-    /// Opens the page for moving a playlist or changing a folder.
+    /// Opens the page for moving a playlist, or a folder's menu.
     fn right_click(&mut self, x: i32, y: i32) -> Result<()> {
         if self.glide.is_some() {
             return self.stop_glide();
@@ -1058,10 +1177,17 @@ impl Panel {
         if self.grip.is_some() || self.painter.dragged.is_some() || self.held_row.is_some() {
             return Ok(());
         }
+        if playlists::menu().is_some() && self.painter.page_button_at(x, y).is_some() {
+            return Ok(());
+        }
+        playlists::close_menu();
+        self.keep_name()?;
         self.set_typing(false)?;
         self.painter.mouse = Some((x, y));
-        if let Some(pointed) = self.painter.row_under_mouse() {
-            playlists::right_click(pointed.item);
+        if let Some(pointed) = self.painter.row_under_mouse()
+            && let Some(place) = self.painter.on_list(x, y)
+        {
+            playlists::right_click(pointed.item, place);
         }
         self.tell_bar(PANEL_CHANGED, 0)
     }
@@ -1177,6 +1303,12 @@ fn with_panel(action: impl FnOnce(&mut Panel) -> Result<()>) {
             report(action(panel));
         }
     });
+}
+
+/// Whether you're holding a key down.
+fn is_down(key: VIRTUAL_KEY) -> bool {
+    // The number is negative while it's down.
+    unsafe { GetKeyState(key.0 as i32) < 0 }
 }
 
 /// Whether the mouse is on the panel's text box. Says no if the panel is busy.
@@ -1299,6 +1431,15 @@ extern "system" fn handle_message(
             WM_KEYDOWN if wparam.0 == VK_UP.0 as usize || wparam.0 == VK_DOWN.0 as usize => {
                 let is_down = wparam.0 == VK_DOWN.0 as usize;
                 with_panel(|panel| panel.press_arrow(is_down));
+                LRESULT(0)
+            }
+            WM_KEYDOWN
+                if matches!(
+                    VIRTUAL_KEY(wparam.0 as u16),
+                    VK_LEFT | VK_RIGHT | VK_HOME | VK_END | VK_DELETE
+                ) =>
+            {
+                with_panel(|panel| panel.press_text_key(VIRTUAL_KEY(wparam.0 as u16)));
                 LRESULT(0)
             }
             WM_CHAR => {
