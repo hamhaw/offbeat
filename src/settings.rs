@@ -13,7 +13,7 @@ const REMEMBER_PLAYLISTS: PCWSTR = w!("RememberPlaylists");
 const PLAYLISTS_OPEN: PCWSTR = w!("PlaylistsOpen");
 
 /// Whether the panel should reopen with the playlists how you left them. This is
-/// the one you can change, in the tray icon's menu.
+/// the one you can change, in the settings or the tray icon's menu.
 pub fn remembers_playlists() -> bool {
     read(REMEMBER_PLAYLISTS, true)
 }

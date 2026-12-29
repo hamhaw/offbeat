@@ -157,6 +157,7 @@ pub fn toggle(bar: HWND, taskbar: HWND, last_used: HWND, song: Option<&NowPlayin
         report(panel.painter.set_song(song));
         // Start with the whole list each time.
         playlists::start_over();
+        setup::close_settings();
         volume::start_over();
         source::set_title(song.map(|song| song.title.as_str()));
         source::start_over();
@@ -890,6 +891,9 @@ impl Panel {
             }
             return self.set_typing(false);
         }
+        if setup::go_back() {
+            return self.tell_bar(PANEL_CHANGED, 0);
+        }
         if playlists::go_back() || playlists::clear_text() {
             return self.redraw_list();
         }
@@ -987,6 +991,7 @@ impl Panel {
             setup::opened(self.bar);
         } else {
             playlists::start_over();
+            setup::close_settings();
         }
         report(settings::save_playlists_open(self.painter.side_open));
         // Do the slow part before the slide begins, so that it starts smoothly.
@@ -1016,7 +1021,12 @@ impl Panel {
             return self.tell_bar(PANEL_CHANGED, 0);
         }
         if let Some(button) = self.painter.page_button_at(x, y) {
-            playlists::press_button(button);
+            if button == PageButton::Settings {
+                self.set_typing(false)?;
+                setup::press(Press::OpenSettings, self.bar);
+            } else {
+                playlists::press_button(button);
+            }
             // The page may be different now, with other buttons.
             self.painter.list.lit_button = self.painter.page_button_at(x, y);
             return self.tell_bar(PANEL_CHANGED, 0);

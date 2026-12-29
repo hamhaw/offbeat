@@ -72,6 +72,8 @@ pub enum Item {
 pub enum PageButton {
     /// The plus at the top.
     Add,
+    /// Next to the plus. The panel deals with this one.
+    Settings,
     /// The wide one under the list.
     Main,
     Back,
@@ -770,6 +772,7 @@ pub fn press_button(button: PageButton) {
             (PageButton::Open, _) => {}
             // The first click only asks whether you're sure.
             (PageButton::Delete, _) => list.is_deleting = true,
+            (PageButton::Settings, _) => {} // the panel opens those
         }
     });
 }

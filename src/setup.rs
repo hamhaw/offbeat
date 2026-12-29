@@ -1,6 +1,7 @@
-// The steps for connecting to Spotify, shown where the playlists go.
+// The steps for connecting to Spotify, and the settings, shown where the
+// playlists go.
 //
-// This file decides what each step says and what its buttons do. setup_paint.rs
+// This file decides what each page says and what its buttons do. setup_paint.rs
 // draws them. It remembers where you are even while the panel is closed.
 
 use std::cell::RefCell;
@@ -15,25 +16,51 @@ use windows::core::{Error, Result};
 use crate::account::{self, ADDRESS, Playlist};
 use crate::app::report;
 use crate::clipboard;
+use crate::folders;
 use crate::playlists;
+use crate::settings;
 use crate::source;
+use crate::startup;
 use crate::volume;
 use crate::window::{ACCOUNT_NEWS, notifier};
 
 /// Where you make your own Spotify app.
 const DASHBOARD: &str = "https://developer.spotify.com/dashboard";
+const PRIVACY_POLICY: &str = "https://github.com/hamhaw/offbeat/blob/main/PRIVACY.md";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Page {
     Start,
-    CreateApp,
+    /// Sends you to Spotify's site.
+    Dashboard,
+    Form,
     /// Explains the address that you paste into Spotify's site.
     Address,
     AddId,
+    /// The same, for the ID of a friend who has added you to their app.
+    FriendId,
     SignIn,
+    /// Helps when Spotify doesn't accept the address.
+    WrongAddress,
     /// Waiting for you to finish in the browser.
     Waiting,
     Connected,
+}
+
+/// The pages that the settings button opens, on top of whatever was there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Settings {
+    Main,
+    /// Asks whether you're sure, and what to do with your folders.
+    Disconnect,
+}
+
+/// The boxes in Spotify's form. We have something to paste in each one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Field {
+    Name,
+    Description,
+    Address,
 }
 
 /// What a button here does.
@@ -41,10 +68,20 @@ pub enum Page {
 pub enum Press {
     GoTo(Page),
     OpenSpotify,
-    CopyAddress,
+    OpenPolicy,
+    Copy(Field),
     PasteId,
     SignIn,
     LoadPlaylists,
+    OpenSettings,
+    CloseSettings,
+    StartWithWindows,
+    RememberPlaylists,
+    /// Asks first.
+    AskToDisconnect,
+    Disconnect {
+        delete_folders: bool,
+    },
 }
 
 /// One piece of a page. They go underneath each other, in order.
@@ -63,6 +100,10 @@ pub enum Part {
     Warning(&'static str),
     MainButton(&'static str, Press),
     Button(&'static str, Press),
+    /// A button that copies something, and whether it already has.
+    Copy(&'static str, bool, Press),
+    /// Something you can turn on or off, and whether it's on.
+    Tick(&'static str, bool, Press),
     Link(&'static str, Press),
     /// Buttons at the very bottom, on the left and right.
     Footer(Option<(&'static str, Press)>, Option<(&'static str, Press)>),
@@ -71,7 +112,7 @@ pub enum Part {
 
 /// What comes back from the work that has to wait for something.
 enum News {
-    Copied,
+    Copied(Field),
     IdWorks(String),
     SignedIn,
     Playlists(Vec<Playlist>),
@@ -84,11 +125,18 @@ enum News {
 
 struct Setup {
     page: Page,
+    // The settings, if you've opened them.
+    settings: Option<Settings>,
     client_id: String,
     // What went wrong, or empty.
     message: String,
-    copied: bool,
+    // What you've copied on this page.
+    copied: Vec<Field>,
     is_checking: bool,
+    // Whether Spotify has just said that your ID is right.
+    id_works: bool,
+    // Whether you're using a friend's ID, and skipped making an app.
+    has_friend: bool,
     // Whether Spotify has let us in since the app started. A sign-in that we
     // saved earlier may not work any more, so having one isn't enough.
     has_answered: bool,
@@ -144,7 +192,9 @@ pub fn note_answer() {
 /// Whether your playlists are here, so they show instead of a page.
 pub fn shows_list() -> bool {
     SETUP.with_borrow(|setup| {
-        setup.page == Page::Connected && setup.playlists.is_some_and(|count| count > 0)
+        setup.settings.is_none()
+            && setup.page == Page::Connected
+            && setup.playlists.is_some_and(|count| count > 0)
     })
 }
 
@@ -161,7 +211,35 @@ pub fn sign_in_again(message: String) {
 
 /// Does what a button is for. `bar` hears about it when there's news.
 pub fn press(press: Press, bar: HWND) {
+    if let Press::Disconnect { delete_folders } = press {
+        if let Err(error) = disconnect(delete_folders) {
+            SETUP.with_borrow_mut(|setup| {
+                setup.version += 1;
+                setup.message = error.message();
+            });
+        }
+        return;
+    }
     SETUP.with_borrow_mut(|setup| setup.press(press, bar));
+}
+
+/// Goes back one page in the settings. Says whether they were open.
+pub fn go_back() -> bool {
+    SETUP.with_borrow_mut(|setup| {
+        let was_open = setup.settings.is_some();
+        if was_open {
+            setup.show_settings(match setup.settings {
+                Some(Settings::Disconnect) => Some(Settings::Main),
+                _ => None,
+            });
+        }
+        was_open
+    })
+}
+
+/// Closes the settings, whichever page they're on.
+pub fn close_settings() {
+    while go_back() {}
 }
 
 /// Loads your playlists the first time you slide them out.
@@ -184,9 +262,13 @@ pub fn receive(bar: HWND) {
     });
 }
 
-/// Forgets your sign-in, and goes back to the start.
-pub fn disconnect() -> Result<()> {
+/// Forgets your sign-in, and goes back to the start. Your folders say which
+/// playlists you have, so you choose whether they stay.
+pub fn disconnect(delete_folders: bool) -> Result<()> {
     account::disconnect()?;
+    if delete_folders {
+        report(folders::delete());
+    }
     playlists::clear();
     volume::clear();
     source::clear();
@@ -207,10 +289,13 @@ impl Setup {
             } else {
                 Page::Start
             },
+            settings: None,
             client_id: saved_id.unwrap_or_default(),
             message: String::new(),
-            copied: false,
+            copied: Vec::new(),
             is_checking: false,
+            id_works: false,
+            has_friend: false,
             has_answered: false,
             playlists: None,
             stop: Arc::default(),
@@ -223,11 +308,19 @@ impl Setup {
         self.page == Page::Connected && self.has_answered
     }
 
+    fn show_settings(&mut self, settings: Option<Settings>) {
+        self.settings = settings;
+        self.message.clear();
+        self.version += 1;
+    }
+
     fn go_to(&mut self, page: Page) {
         self.page = page;
+        self.settings = None;
         self.message.clear();
-        self.copied = false;
+        self.copied.clear();
         self.is_checking = false;
+        self.id_works = false;
     }
 
     fn press(&mut self, press: Press, bar: HWND) {
@@ -238,17 +331,25 @@ impl Setup {
                 self.stop.store(true, Ordering::Relaxed);
                 self.news = None;
                 self.go_to(page);
+                if matches!(page, Page::AddId | Page::FriendId) {
+                    self.has_friend = page == Page::FriendId;
+                }
             }
             // Starting a browser can take a moment, so don't make the panel wait.
             Press::OpenSpotify => {
                 thread::spawn(|| report(account::open_browser(DASHBOARD)));
             }
-            Press::CopyAddress => {
-                self.start(bar, |_| clipboard::copy(ADDRESS).map(|()| News::Copied));
+            Press::OpenPolicy => {
+                thread::spawn(|| report(account::open_browser(PRIVACY_POLICY)));
+            }
+            Press::Copy(field) => {
+                self.start(bar, move |_| {
+                    clipboard::copy(field.text()).map(|()| News::Copied(field))
+                });
             }
             Press::PasteId if self.is_checking => {}
             Press::PasteId => {
-                self.go_to(Page::AddId);
+                self.go_to(self.page);
                 self.is_checking = true;
                 self.start(bar, |_| {
                     let id = read_id(&clipboard::paste()?)?;
@@ -267,6 +368,23 @@ impl Setup {
                 self.go_to(Page::Connected);
                 self.start(bar, |_| account::get_playlists().map(News::Playlists));
             }
+            Press::OpenSettings => self.show_settings(Some(Settings::Main)),
+            Press::CloseSettings => self.show_settings(None),
+            Press::AskToDisconnect => self.show_settings(Some(Settings::Disconnect)),
+            Press::StartWithWindows => {
+                let changed = if startup::is_on() {
+                    startup::turn_off()
+                } else {
+                    startup::turn_on()
+                };
+                self.message = changed.err().map_or(String::new(), |error| error.message());
+            }
+            Press::RememberPlaylists => {
+                let changed = settings::set_remember_playlists(!settings::remembers_playlists());
+                self.message = changed.err().map_or(String::new(), |error| error.message());
+            }
+            // The function that calls this one deals with it.
+            Press::Disconnect { .. } => {}
         }
     }
 
@@ -297,10 +415,11 @@ impl Setup {
     fn hear(&mut self, news: News, bar: HWND) {
         self.version += 1;
         match news {
-            News::Copied => self.copied = true,
+            News::Copied(field) => self.copied.push(field),
             News::IdWorks(id) => {
                 self.client_id = id;
                 self.go_to(Page::SignIn);
+                self.id_works = true;
             }
             News::SignedIn => {
                 self.has_answered = true;
@@ -323,44 +442,121 @@ impl Setup {
         }
     }
 
+    /// What the settings look like, from top to bottom.
+    fn settings_parts(&self, page: Settings) -> Vec<Part> {
+        let title = |text: &str| Part::Title(text.to_string());
+        let text = |text: &str| Part::Text(text.to_string());
+
+        let mut parts = Vec::new();
+        match page {
+            Settings::Main => {
+                let (starts, remembers) = (startup::is_on(), settings::remembers_playlists());
+                parts.extend([
+                    Part::Heading("Settings", ""),
+                    Part::Tick("Start with Windows", starts, Press::StartWithWindows),
+                    Part::Space(8.0),
+                    Part::Tick(
+                        "Remember open playlists",
+                        remembers,
+                        Press::RememberPlaylists,
+                    ),
+                    Part::Space(20.0),
+                    title("Spotify account"),
+                    Part::Space(6.0),
+                    Part::Button("Disconnect", Press::AskToDisconnect),
+                    Part::Space(20.0),
+                    Part::Link("Privacy policy", Press::OpenPolicy),
+                ]);
+            }
+            Settings::Disconnect => {
+                parts.extend([
+                    Part::Heading("Settings", ""),
+                    title("Disconnect Spotify?"),
+                    text("This deletes your sign-in from this PC. You can connect again later."),
+                    Part::Space(12.0),
+                ]);
+                let disconnect = |delete_folders| Press::Disconnect { delete_folders };
+                if folders::are_saved() {
+                    parts.extend([
+                        text("Your folders can stay on this PC until then, or go too."),
+                        Part::Space(12.0),
+                        Part::MainButton("Keep my folders", disconnect(false)),
+                        Part::Space(6.0),
+                        Part::Button("Delete them too", disconnect(true)),
+                    ]);
+                } else {
+                    parts.push(Part::MainButton("Disconnect", disconnect(false)));
+                }
+            }
+        }
+        if !self.message.is_empty() {
+            parts.push(Part::Space(12.0));
+            parts.push(title(&self.message));
+        }
+        let back = match page {
+            Settings::Main => Press::CloseSettings,
+            Settings::Disconnect => Press::OpenSettings,
+        };
+        parts.push(Part::Footer(Some(("Back", back)), None));
+        parts
+    }
+
     /// What the current page looks like, from top to bottom.
     fn parts(&self) -> Vec<Part> {
+        if let Some(page) = self.settings {
+            return self.settings_parts(page);
+        }
         let title = |text: &str| Part::Title(text.to_string());
         let text = |text: &str| Part::Text(text.to_string());
         let back_to = |page| Some(("Back", Press::GoTo(page)));
+        let copy =
+            |label, field| Part::Copy(label, self.copied.contains(&field), Press::Copy(field));
 
         let mut parts = Vec::new();
         match self.page {
             Page::Start => parts.extend([
                 Part::Heading("Playlists", ""),
-                title("Not set up yet"),
-                text("Connect your own Spotify to pick playlists here. It takes a few minutes, once."),
-                Part::Space(16.0),
-                Part::MainButton("Set up", Press::GoTo(Page::CreateApp)),
-                Part::Space(16.0),
-                title("Good to know"),
-                text("Not made by Spotify. This app only talks to Spotify, and never sees your password."),
-            ]),
-            Page::CreateApp => parts.extend([
-                Part::Heading("Set up", "1/3"),
-                Part::Progress(1),
-                title("Create an app"),
-                Part::Step("1", "Log in, then click Create app"),
-                Part::Step("2", "Pick any name"),
-                Part::Step("3", "Paste our address as Redirect URI"),
-                Part::Step("4", "Tick Web API"),
-                Part::Step("5", "Save"),
+                title("Want your playlists here?"),
+                text("It's optional. It takes about 5 minutes, and needs Premium."),
                 Part::Space(12.0),
-                Part::MainButton("Spotify dev dashboard", Press::OpenSpotify),
+                Part::MainButton("Set up", Press::GoTo(Page::Dashboard)),
+                Part::Space(10.0),
+                Part::Link("A friend sent me an ID", Press::GoTo(Page::FriendId)),
+                Part::Space(16.0),
+                title("Stays on your PC"),
+                text("Nothing is sent to us, and we never see your password. Not made by Spotify."),
+                Part::Footer(Some(("Privacy policy", Press::OpenPolicy)), None),
+            ]),
+            Page::Dashboard => parts.extend([
+                Part::Heading("Set up", "1/4"),
+                Part::Progress(1),
+                title("Open Spotify's page"),
+                text("It's made for developers, so it looks technical. You only fill in one short form."),
+                Part::Space(12.0),
+                Part::MainButton("Open the page", Press::OpenSpotify),
+                Part::Space(12.0),
+                text("On that page:"),
+                Part::Step("1", "Log in"),
+                Part::Step("2", "Click Create app"),
+                Part::Footer(back_to(Page::Start), Some(("Next", Press::GoTo(Page::Form)))),
+            ]),
+            Page::Form => parts.extend([
+                Part::Heading("Set up", "2/4"),
+                Part::Progress(2),
+                title("Fill in the form"),
+                text("Click to copy, then paste it in the box with that name."),
                 Part::Space(8.0),
-                Part::Button(
-                    if self.copied { "Copied" } else { "Copy address" },
-                    Press::CopyAddress,
-                ),
+                copy("App name", Field::Name),
+                Part::Space(6.0),
+                copy("Description", Field::Description),
+                Part::Space(6.0),
+                copy("Redirect URI", Field::Address),
                 Part::Space(8.0),
-                Part::Link("What's this address?", Press::GoTo(Page::Address)),
+                text("If it asks, tick Web API. Agree to the terms, then save."),
+                Part::Space(6.0),
+                Part::Link("What's a redirect URI?", Press::GoTo(Page::Address)),
                 Part::Footer(
-                    back_to(Page::Start),
+                    back_to(Page::Dashboard),
                     Some(("Next", Press::GoTo(Page::AddId))),
                 ),
             ]),
@@ -374,57 +570,108 @@ impl Setup {
                 text("After you sign in, Spotify sends your browser here so the app knows."),
                 Part::Space(9.0),
                 text("It's only open while you sign in, and other PCs can't reach it."),
-                Part::Footer(back_to(Page::CreateApp), None),
+                Part::Footer(back_to(Page::Form), None),
             ]),
-            Page::AddId => {
+            Page::AddId | Page::FriendId => {
+                let is_friend = self.page == Page::FriendId;
+                if is_friend {
+                    parts.extend([
+                        Part::Heading("Friend's ID", ""),
+                        title("Use a friend's ID"),
+                        text("They add your Spotify email to their app, then send you its Client ID to copy."),
+                    ]);
+                } else {
+                    parts.extend([
+                        Part::Heading("Set up", "3/4"),
+                        Part::Progress(3),
+                        title("Copy your Client ID"),
+                        text("Copy it from your new app's page, then click below."),
+                    ]);
+                }
                 parts.extend([
-                    Part::Heading("Set up", "2/3"),
-                    Part::Progress(2),
-                    title("Add your ID"),
-                    text("Copy the Client ID from your app's page, then click below."),
                     Part::Space(12.0),
                     Part::Warning("Do not copy the client secret"),
                     Part::Space(12.0),
-                    Part::MainButton(
-                        if self.is_checking { "Checking" } else { "Paste ID" },
-                        Press::PasteId,
-                    ),
-                    Part::Space(16.0),
                 ]);
-                if self.message.is_empty() {
+                parts.push(Part::MainButton("Paste ID", Press::PasteId));
+                parts.push(Part::Space(12.0));
+                if self.is_checking {
+                    parts.push(title("Checking your ID"));
+                } else if self.message.is_empty() {
                     parts.push(title("Good to know"));
-                    parts.push(text("The ID isn't a password. We only send it to Spotify."));
+                    parts.push(text("It's a public ID, not a password. We only send it to Spotify."));
                 } else {
                     parts.push(title(&self.message));
                 }
-                parts.push(Part::Footer(back_to(Page::CreateApp), None));
+                let back = if is_friend { Page::Start } else { Page::Form };
+                parts.push(Part::Footer(back_to(back), None));
             }
             Page::SignIn => {
+                if self.has_friend {
+                    parts.push(Part::Heading("Friend's ID", ""));
+                } else {
+                    parts.extend([Part::Heading("Set up", "4/4"), Part::Progress(4)]);
+                }
                 parts.extend([
-                    Part::Heading("Set up", "3/3"),
-                    Part::Progress(3),
-                    title("Sign in"),
+                    title(if self.id_works {
+                        "ID works, now sign in"
+                    } else {
+                        "Sign in"
+                    }),
                     text("Spotify will ask if this app can:"),
                     Part::Step("-", "See your playlists"),
                     Part::Step("-", "See your devices"),
                     Part::Step("-", "Control playback"),
-                    Part::Space(16.0),
+                    Part::Space(12.0),
                     Part::MainButton("Sign in", Press::SignIn),
-                    Part::Space(16.0),
+                    Part::Space(12.0),
                 ]);
                 if self.message.is_empty() {
                     parts.push(title("Good to know"));
-                    parts.push(text("Your password stays on Spotify's page. Disconnect any time from the tray icon."));
+                    parts.push(text("Your password stays on Spotify's page. Disconnect any time in the settings."));
                 } else {
                     parts.push(title(&self.message));
                 }
-                parts.push(Part::Footer(back_to(Page::AddId), None));
+                let back = if self.has_friend {
+                    Page::FriendId
+                } else {
+                    Page::AddId
+                };
+                parts.push(Part::Footer(back_to(back), None));
             }
             Page::Waiting => parts.extend([
-                Part::Heading("Set up", "3/3"),
-                Part::Progress(3),
+                Part::Heading("Sign in", ""),
                 title("Waiting for Spotify"),
-                text("Finish signing in on Spotify's page in your browser. This changes by itself."),
+                text("Click Agree on Spotify's page in your browser. This changes by itself."),
+                Part::Space(16.0),
+                title("Does it say invalid redirect URI?"),
+                Part::Space(4.0),
+                Part::Link("Fix that", Press::GoTo(Page::WrongAddress)),
+                Part::Footer(back_to(Page::SignIn), None),
+            ]),
+            Page::WrongAddress if self.has_friend => parts.extend([
+                Part::Heading("Fix it", ""),
+                title("The address didn't match"),
+                text("Ask your friend to add this under Redirect URIs in their Spotify app:"),
+                Part::Space(8.0),
+                copy("Address", Field::Address),
+                Part::Space(8.0),
+                Part::MainButton("Sign in again", Press::SignIn),
+                Part::Footer(back_to(Page::SignIn), None),
+            ]),
+            Page::WrongAddress => parts.extend([
+                Part::Heading("Fix it", ""),
+                title("The address didn't match"),
+                Part::Step("1", "Open your app on Spotify's page"),
+                Part::Step("2", "Click Edit next to App details"),
+                Part::Step("3", "Paste the address under Redirect URIs"),
+                Part::Step("4", "Save"),
+                Part::Space(12.0),
+                copy("Address", Field::Address),
+                Part::Space(6.0),
+                Part::Button("Open the page", Press::OpenSpotify),
+                Part::Space(6.0),
+                Part::MainButton("Sign in again", Press::SignIn),
                 Part::Footer(back_to(Page::SignIn), None),
             ]),
             Page::Connected => {
@@ -443,9 +690,22 @@ impl Setup {
                 } else {
                     parts.push(text("Loading your playlists"));
                 }
+                // The list has a button for this, but it isn't here yet.
+                parts.push(Part::Footer(None, Some(("Settings", Press::OpenSettings))));
             }
         }
         parts
+    }
+}
+
+impl Field {
+    /// What to paste in this box.
+    fn text(self) -> &'static str {
+        match self {
+            Field::Name => "My Offbeat",
+            Field::Description => "A small remote for my taskbar",
+            Field::Address => ADDRESS,
+        }
     }
 }
 
@@ -475,9 +735,56 @@ mod tests {
     }
 
     #[test]
+    fn every_page_has_a_way_out() {
+        let mut setup = Setup::new(None);
+        for page in [
+            Page::Start,
+            Page::Dashboard,
+            Page::Form,
+            Page::Address,
+            Page::AddId,
+            Page::FriendId,
+            Page::SignIn,
+            Page::WrongAddress,
+            Page::Waiting,
+        ] {
+            setup.page = page;
+            let leaves = |button: &Option<(&str, Press)>| matches!(button, Some((_, Press::GoTo(to))) if *to != page);
+            let has_way_out = setup.parts().iter().any(|part| match part {
+                Part::MainButton(_, press) => matches!(press, Press::GoTo(_)),
+                Part::Footer(left, right) => leaves(left) || leaves(right),
+                _ => false,
+            });
+            assert!(has_way_out, "{page:?}");
+        }
+    }
+
+    #[test]
     fn starts_where_it_should() {
         assert_eq!(Setup::new(None).page, Page::Start);
         assert_eq!(Setup::new(Some("id".into())).page, Page::Connected);
+    }
+
+    #[test]
+    fn settings_go_back_one_page_at_a_time() {
+        let open = |settings| {
+            SETUP.with_borrow_mut(|setup| {
+                *setup = Setup::new(Some("id".into()));
+                setup.playlists = Some(3);
+                setup.settings = settings;
+            });
+        };
+        let now = || SETUP.with_borrow(|setup| setup.settings);
+        open(Some(Settings::Disconnect));
+        assert!(!shows_list() && is_connected());
+        assert!(go_back());
+        assert_eq!(now(), Some(Settings::Main));
+        assert!(go_back());
+        assert!(shows_list() && !go_back());
+
+        open(Some(Settings::Disconnect));
+        close_settings();
+        assert!(shows_list());
     }
 
     #[test]

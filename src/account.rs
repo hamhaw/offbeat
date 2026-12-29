@@ -48,6 +48,9 @@ const VOLUME_PAGE: &str = "https://api.spotify.com/v1/me/player/volume";
 
 const PLAYER_PAGE: &str = "https://api.spotify.com/v1/me/player?additional_types=episode";
 
+/// We don't show more letters than this of why Spotify refused.
+const LONGEST_REASON: usize = 80;
+
 /// What we ask to be allowed to do: see your playlists, find Spotify on this PC,
 /// and play something or change the volume there.
 const PERMISSIONS: &str =
@@ -192,7 +195,7 @@ pub fn check_id(client_id: &str) -> Result<()> {
         Ok(())
     } else if reason == "invalid_client" {
         Err(problem(
-            "Spotify doesn't know that ID. Did you copy the secret?",
+            "Spotify doesn't know that ID. Copy the public Client ID, not the secret.",
         ))
     } else {
         Err(problem("Spotify couldn't check that ID. Try again."))
@@ -513,6 +516,12 @@ fn check(status: HttpStatusCode, answer: &JsonObject) -> Result<()> {
             "We need one more permission. Please sign in again.",
         ));
     }
+    // Someone else's app only lets in the people on its list.
+    if lower.contains("not registered") || lower.contains("not be registered") {
+        return Err(problem(
+            "You aren't on this app's list. Ask its owner to add your Spotify email.",
+        ));
+    }
     Err(problem(&format!("Spotify said no: {reason}")))
 }
 
@@ -536,9 +545,25 @@ fn client() -> Result<HttpClient> {
 fn send(request: &HttpRequestMessage) -> Result<(HttpStatusCode, JsonObject)> {
     let response = client()?.SendRequestAsync(request)?.join()?;
     let text = response.Content()?.ReadAsStringAsync()?.join()?;
-    // Some answers are empty, so make do without.
-    let answer = JsonObject::Parse(&text).or_else(|_| JsonObject::new())?;
-    Ok((response.StatusCode()?, answer))
+    Ok((response.StatusCode()?, read_reply(&text)?))
+}
+
+/// Some answers are empty, and some refusals are only a sentence. That sentence
+/// goes where the reason usually is.
+fn read_reply(text: &HSTRING) -> Result<JsonObject> {
+    if let Ok(answer) = JsonObject::Parse(text) {
+        return Ok(answer);
+    }
+    let (answer, error) = (JsonObject::new()?, JsonObject::new()?);
+    let sentence: String = text
+        .to_string_lossy()
+        .chars()
+        .take(LONGEST_REASON)
+        .collect();
+    let sentence = JsonValue::CreateStringValue(&HSTRING::from(sentence))?;
+    error.SetNamedValue(h!("message"), &sentence)?;
+    answer.SetNamedValue(h!("error"), &error)?;
+    Ok(answer)
 }
 
 /// Waits for Spotify to send your browser back to us, with a code.
@@ -714,6 +739,19 @@ mod tests {
         assert_eq!(kind(no_key, "Permissions missing"), ENDED);
         assert_eq!(kind(not_allowed, "Insufficient client scope"), ENDED);
         assert_eq!(kind(not_allowed, "Premium required"), E_FAIL);
+    }
+
+    #[test]
+    fn understands_a_refusal_that_is_only_a_sentence() {
+        let told = |text: &str| {
+            let answer = read_reply(&HSTRING::from(text)).unwrap();
+            check(HttpStatusCode::Forbidden, &answer)
+                .unwrap_err()
+                .message()
+        };
+        assert!(told("User not registered in the Developer Dashboard").contains("Ask its owner"));
+        assert!(told("Too tired").ends_with("Too tired"));
+        assert!(check(HttpStatusCode::NoContent, &read_reply(h!("")).unwrap()).is_ok());
     }
 
     #[test]

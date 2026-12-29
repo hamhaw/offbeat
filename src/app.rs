@@ -215,11 +215,7 @@ fn open_menu(window: HWND) -> Result<()> {
             let _ = SetForegroundWindow(last_used);
         }
         if picked == DISCONNECT || picked == DISCONNECT_AND_DELETE {
-            let disconnected = setup::disconnect();
-            if disconnected.is_ok() && picked == DISCONNECT_AND_DELETE {
-                report(folders::delete());
-            }
-            report(disconnected);
+            report(setup::disconnect(picked == DISCONNECT_AND_DELETE));
         }
         if picked == QUIT {
             DestroyWindow(window)?;

@@ -1,4 +1,4 @@
-// Draws the setup steps. What they say is in setup.rs.
+// Draws the setup steps and the settings. What they say is in setup.rs.
 //
 // Working out where text goes is the slow part, so that only happens when the
 // page changes. After that, drawing it is quick.
@@ -8,7 +8,8 @@ use windows::core::Result;
 
 use crate::account::ADDRESS;
 use crate::canvas::{
-    BACKGROUND, Canvas, DANGER, DIVIDER, LINE_HEIGHT, MUTED, OUTLINE, Paragraph, TEXT, area, fade,
+    BACKGROUND, Canvas, DANGER, DIVIDER, LINE_HEIGHT, MUTED, OUTLINE, Paragraph, Shape, TEXT, area,
+    fade,
 };
 use crate::setup::{self, Part, Press};
 
@@ -23,8 +24,27 @@ const BUTTON_HEIGHT: f32 = 28.0;
 const BOX_GAP: f32 = 7.0;
 /// How far a step's text is from its number.
 const STEP_INDENT: f32 = 16.0;
-const STEPS: usize = 3;
+/// The box of something you can turn on, the block inside it when it's on, and how
+/// far the text is from its left side.
+const TICK_BOX: f32 = 11.0;
+const TICK_EDGE: f32 = 3.0;
+const TICK_INDENT: f32 = 20.0;
+const STEPS: usize = 4;
 const STEP_BAR_GAP: f32 = 4.0;
+
+const ICON_SIZE: f32 = 12.0;
+/// Two sheets of paper, one behind the other.
+const COPY_ICON: &[Shape] = &[
+    &[
+        [4.5, 4.5],
+        [10.5, 4.5],
+        [10.5, 10.5],
+        [4.5, 10.5],
+        [4.5, 4.5],
+    ],
+    &[[2.5, 7.5], [1.5, 7.5], [1.5, 1.5], [7.5, 1.5], [7.5, 2.5]],
+];
+const TICK_ICON: &[Shape] = &[&[[1.5, 6.5], [4.5, 9.5], [10.5, 2.5]]];
 
 struct PlacedText {
     text: Paragraph,
@@ -42,6 +62,8 @@ enum Style {
     Link,
     /// Only text.
     Plain,
+    /// Text with a box in front, and whether it's on.
+    Tick(bool),
 }
 
 struct PlacedButton {
@@ -49,6 +71,8 @@ struct PlacedButton {
     style: Style,
     space: D2D_RECT_F,
     label: PlacedText,
+    /// Goes at the right end, if there is one.
+    icon: Option<&'static [Shape]>,
 }
 
 /// One page, ready to draw.
@@ -135,6 +159,31 @@ impl SetupPainter {
             Part::Button(text, press) => {
                 self.place_block(canvas, text, press, Style::Outlined, top)
             }
+            Part::Copy(text, is_copied, press) => {
+                let height = self.place_block(canvas, text, press, Style::Outlined, top)?;
+                if let Some(button) = self.buttons.last_mut() {
+                    button.label.left = LEFT + BOX_GAP;
+                    button.icon = Some(if is_copied { TICK_ICON } else { COPY_ICON });
+                }
+                Ok(height)
+            }
+            Part::Tick(text, is_on, press) => {
+                let text = canvas.prepare_paragraph(text, ROOM - TICK_INDENT, true)?;
+                let height = text.height;
+                self.buttons.push(PlacedButton {
+                    press,
+                    style: Style::Tick(is_on),
+                    space: area(LEFT, top, ROOM, height),
+                    label: PlacedText {
+                        text,
+                        left: LEFT + TICK_INDENT,
+                        top,
+                        color: MUTED,
+                    },
+                    icon: None,
+                });
+                Ok(height)
+            }
             Part::Link(text, press) => {
                 self.place_words(canvas, text, press, Style::Link, LEFT, top)?;
                 Ok(LINE_HEIGHT)
@@ -203,6 +252,7 @@ impl SetupPainter {
                     TEXT
                 },
             },
+            icon: None,
         });
         Ok(BUTTON_HEIGHT)
     }
@@ -228,6 +278,7 @@ impl SetupPainter {
                 top,
                 color: MUTED,
             },
+            icon: None,
         });
         Ok(())
     }
@@ -239,6 +290,7 @@ impl SetupPainter {
             // Text on its own is small, so let it reach a little further.
             let extra = match button.style {
                 Style::Main | Style::Outlined => 0.0,
+                Style::Tick(_) => 3.0,
                 Style::Link | Style::Plain => 5.0,
             };
             (space.left - extra..space.right + extra).contains(&x)
@@ -285,6 +337,21 @@ impl SetupPainter {
                 color = BACKGROUND;
             }
             Style::Outlined => canvas.draw_outline(space, fade(OUTLINE, solid))?,
+            Style::Tick(is_on) => {
+                if is_on || is_pointed {
+                    color = TEXT;
+                }
+                // In the middle of the first line.
+                let top = space.top + ((LINE_HEIGHT - TICK_BOX) / 2.0).round();
+                let line = if is_pointed { TEXT } else { OUTLINE };
+                let square = area(space.left, top, TICK_BOX, TICK_BOX);
+                canvas.draw_outline(square, fade(line, solid))?;
+                if is_on {
+                    let size = TICK_BOX - TICK_EDGE * 2.0;
+                    let block = area(space.left + TICK_EDGE, top + TICK_EDGE, size, size);
+                    canvas.fill(block, fade(TEXT, solid))?;
+                }
+            }
             Style::Link | Style::Plain => {
                 if is_pointed {
                     color = TEXT;
@@ -295,6 +362,11 @@ impl SetupPainter {
                     canvas.fill(line, fade(color, solid))?;
                 }
             }
+        }
+        if let Some(icon) = button.icon {
+            let left = space.right - BOX_GAP - ICON_SIZE;
+            let top = space.top + (BUTTON_HEIGHT - ICON_SIZE) / 2.0;
+            canvas.draw_icon(icon, left, top, fade(color, solid))?;
         }
         draw_text(canvas, &button.label, color, solid)
     }

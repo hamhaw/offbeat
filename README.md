@@ -23,25 +23,30 @@ To update, download the new `.msi` and click through it. It replaces the version
 
 ## Set up playlists and volume
 
-The bar and its buttons work straight away. For playlists and the volume, you connect your own Spotify account. It takes a few minutes, once, and **needs Spotify Premium**.
+The bar and its buttons work straight away. For playlists and the volume, you connect your own Spotify account. It takes about five minutes, once, and **needs Spotify Premium**.
 
-Spotify only lets small apps like this one have five users, so everyone makes their own free "app" on Spotify's site. It's only a form, and there's nothing to program.
+Spotify only lets small apps like this one have five users, so you make your own free "app" on Spotify's site. The page is made for developers and looks technical, but you only fill in one short form.
 
 Click the song on your taskbar, then the list button at the top of the panel, then **Set up**. Offbeat takes you through these steps:
 
-<img src="docs/setup.png" width="652" alt="The three setup steps in Offbeat: create an app, add your ID, and sign in.">
+<img src="docs/setup.png" width="864" alt="The four setup steps in Offbeat: open Spotify's page, fill in the form, copy your Client ID, and sign in.">
 
-1. **Create an app**
-   - Click **Copy address**, then **Spotify dev dashboard**. Log in there and click **Create app**.
-   - Type any name and description.
-   - Paste the address under **Redirect URI**, and click **Add** if there's a button for it. It should be `http://127.0.0.1:47821/callback`.
+1. **Open Spotify's page**
+   - Click **Open the page**. Log in there and click **Create app**.
+2. **Fill in the form**
+   - Offbeat has a button for each box. Click it to copy, then paste into the box with the same name.
+   - The **Redirect URI** should be `http://127.0.0.1:47821/callback`. Click **Add** if there's a button for it.
    - If it asks which APIs you'll use, tick **Web API**.
-   - Accept the terms and click **Save**. Then click **Next** in Offbeat.
-2. **Add your ID**
+   - Accept the terms and click **Save**.
+3. **Copy your Client ID**
    - Copy the **Client ID** from your new app's page, then click **Paste ID** in Offbeat.
    - Don't copy the client secret. Offbeat doesn't need it, and you shouldn't give it to anyone.
-3. **Sign in**
+4. **Sign in**
    - Click **Sign in** and agree on Spotify's page. Your playlists then appear in Offbeat.
+
+### Using a friend's app instead
+
+If a friend already has Offbeat set up, you can skip the form. They open their app on Spotify's site, add your name and Spotify email under **User Management**, and send you their **Client ID**, never the secret. Copy it, click **A friend sent me an ID** in Offbeat, then **Paste ID**. You sign in as yourself, so you each only see your own playlists.
 
 ## Using it
 
@@ -60,7 +65,8 @@ Click the song on your taskbar, then the list button at the top of the panel, th
 | Change the order | Drag a playlist or folder |
 | Move a playlist to a folder | Drag it there, or right-click it |
 | Rename or delete a folder | Right-click it |
-| Start with Windows, disconnect or quit | Click Offbeat's icon by the clock |
+| Change the settings or disconnect Spotify | Click the sliders button above your playlists |
+| Do that without the panel, or quit | Click Offbeat's icon by the clock |
 
 Folders are kept on your PC and don't change anything in Spotify. Spotify doesn't share its own folders with other apps, so you make yours here.
 
@@ -75,11 +81,13 @@ Folders are kept on your PC and don't change anything in Spotify. Spotify doesn'
 
 - Offbeat only talks to Spotify. There are no ads, no tracking, and nothing is sent to me.
 - You type your password on Spotify's page, so Offbeat never sees it.
-- Your sign-in is kept in Windows Credential Manager, and your folders in `%APPDATA%\Offbeat`. **Disconnect Spotify**, in the menu of the icon by the clock, deletes your sign-in and lets you choose whether to delete your folders too.
+- Your sign-in is kept in Windows Credential Manager, and your folders in `%APPDATA%\Offbeat`. **Disconnect**, in the settings or the menu of the icon by the clock, deletes your sign-in and lets you choose whether to delete your folders too.
+
+The full [privacy policy](PRIVACY.md) has the details, and there's a short [user agreement](TERMS.md) too.
 
 ## Uninstall
 
-First choose **Disconnect Spotify** from the icon by the clock, and choose whether to keep your folders. Then go to **Settings > Apps > Installed apps**, find Offbeat and click **Uninstall**. If you kept your folders, they're in `%APPDATA%\Offbeat`, which you can delete.
+First choose **Disconnect Spotify** from the icon by the clock, or **Disconnect** in the settings, and choose whether to keep your folders. Then go to **Settings > Apps > Installed apps**, find Offbeat and click **Uninstall**. If you kept your folders, they're in `%APPDATA%\Offbeat`, which you can delete.
 
 ## Build it yourself
 

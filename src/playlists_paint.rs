@@ -59,6 +59,7 @@ const FOLDER_NAME_LEFT: f32 = LEFT + EDGE + ICON_SIZE + 4.0;
 // The buttons around the list.
 const BUTTON_HEIGHT: f32 = 28.0;
 const ADD_BUTTON: D2D_RECT_F = area(END_LEFT, 18.0, ROW_HEIGHT, ROW_HEIGHT);
+const SETTINGS_BUTTON: D2D_RECT_F = area(END_LEFT - ROW_HEIGHT, 18.0, ROW_HEIGHT, ROW_HEIGHT);
 const MAIN_BUTTON: D2D_RECT_F = area(LEFT, 316.0, ROOM, BUTTON_HEIGHT);
 const FOOTER_TOP: f32 = 358.0;
 const BACK_BUTTON: D2D_RECT_F = area(LEFT, FOOTER_TOP - 4.0, 48.0, LINE_HEIGHT + 8.0);
@@ -74,6 +75,13 @@ const LIT_WIDTH: f32 = 4.0;
 const SCROLLBAR_END: f32 = RIGHT + 12.0;
 
 const PLUS_ICON: &[Shape] = &[&[[6.0, 1.5], [6.0, 10.5]], &[[1.5, 6.0], [10.5, 6.0]]];
+/// Two sliders.
+const SETTINGS_ICON: &[Shape] = &[
+    &[[0.5, 3.5], [11.5, 3.5]],
+    &[[8.5, 1.0], [8.5, 6.0]],
+    &[[0.5, 8.5], [11.5, 8.5]],
+    &[[3.5, 6.0], [3.5, 11.0]],
+];
 const CLOSED_ICON: &[Shape] = &[&[[4.5, 2.5], [8.0, 6.0], [4.5, 9.5]]];
 const OPEN_ICON: &[Shape] = &[&[[2.5, 4.5], [6.0, 8.0], [9.5, 4.5]]];
 /// Marks where you clicked the middle button: an arrow up and an arrow down.
@@ -248,7 +256,8 @@ impl ListPainter {
         };
         let page = playlists::page();
         if page == Page::List {
-            return is_on(ADD_BUTTON).then_some(PageButton::Add);
+            let add = is_on(ADD_BUTTON).then_some(PageButton::Add);
+            return add.or(is_on(SETTINGS_BUTTON).then_some(PageButton::Settings));
         }
         if is_on(MAIN_BUTTON) {
             return Some(PageButton::Main);
@@ -502,13 +511,18 @@ impl ListPainter {
     ) -> Result<()> {
         let is_lit = |button| self.lit_button == Some(button);
         if page == Page::List {
-            let mut color = TEXT;
-            if is_lit(PageButton::Add) {
-                canvas.fill(ADD_BUTTON, fade(TEXT, solid))?;
-                color = BACKGROUND;
+            for (button, space, icon) in [
+                (PageButton::Settings, SETTINGS_BUTTON, SETTINGS_ICON),
+                (PageButton::Add, ADD_BUTTON, PLUS_ICON),
+            ] {
+                let mut color = TEXT;
+                if is_lit(button) {
+                    canvas.fill(space, fade(TEXT, solid))?;
+                    color = BACKGROUND;
+                }
+                let (left, top) = (space.left + END_GAP, space.top + END_GAP);
+                canvas.draw_icon(icon, left, top, fade(color, solid))?;
             }
-            let (left, top) = (ADD_BUTTON.left + END_GAP, ADD_BUTTON.top + END_GAP);
-            canvas.draw_icon(PLUS_ICON, left, top, fade(color, solid))?;
         }
         if let Some(label) = &words.main_button {
             // Saving a folder is the main thing to do on its page, but it needs a
