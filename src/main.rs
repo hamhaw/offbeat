@@ -22,11 +22,13 @@
 //   clipboard.rs copies and pastes text
 //   playlists.rs     your playlists, and playing one
 //   playlists_paint.rs   draws them
+//   wave.rs          the moving bars on the one that's playing
 //   folders.rs       your own folders, and saving them
 //   spotify_folders.rs  reads the folders you made in Spotify, to copy them
 //   settings.rs      small choices we remember
 //   spotify_app.rs   finds and opens the Spotify app
 //   account.rs   signs in to your Spotify account, for playlists
+//   volume.rs    Spotify's own volume
 //   worker.rs    waits for Spotify, so the bar doesn't have to
 //   startup.rs   the "Start with Windows" setting
 
@@ -53,6 +55,8 @@ mod setup_paint;
 mod spotify_app;
 mod spotify_folders;
 mod startup;
+mod volume;
+mod wave;
 mod window;
 mod worker;
 

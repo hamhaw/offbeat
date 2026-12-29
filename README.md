@@ -21,9 +21,9 @@ You need 64-bit Windows 11 and the [Spotify app](https://www.spotify.com/downloa
 
 To update, download the new `.msi` and click through it. It replaces the version you have, in the same place, and your playlist folders, settings and sign-in stay as they are.
 
-## Set up playlists
+## Set up playlists and volume
 
-The bar and its buttons work straight away. For playlists, you connect your own Spotify account. It takes a few minutes, once, and **needs Spotify Premium**.
+The bar and its buttons work straight away. For playlists and the volume, you connect your own Spotify account. It takes a few minutes, once, and **needs Spotify Premium**.
 
 Spotify only lets small apps like this one have five users, so everyone makes their own free "app" on Spotify's site. It's only a form, and there's nothing to program.
 
@@ -49,6 +49,7 @@ Click the song on your taskbar, then the list button at the top of the panel, th
 |---|---|
 | Open or close the panel | Click the song on the taskbar |
 | Jump to another part of the song | Drag the progress line in the panel |
+| Change Spotify's volume | Drag the line to the right of the cover, or turn the mouse wheel over it |
 | Play a playlist | Double-click it, or click the play button on its row |
 | Find a playlist | Click the filter box and type |
 | Make a folder | Click **+** above your playlists |

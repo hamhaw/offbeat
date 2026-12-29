@@ -36,6 +36,7 @@ use crate::panel;
 use crate::panel_paint::PANEL_BUTTONS;
 use crate::playlists;
 use crate::setup;
+use crate::volume;
 use crate::worker::{News, Worker};
 
 // Our own message, sent when the worker has news about the song. Windows keeps
@@ -804,6 +805,7 @@ extern "system" fn handle_message(
             ACCOUNT_NEWS => {
                 setup::receive(window);
                 playlists::receive();
+                volume::receive();
                 with_bar(Bar::paint);
                 LRESULT(0)
             }

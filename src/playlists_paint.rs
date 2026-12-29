@@ -18,6 +18,7 @@ use crate::canvas::{
     fade,
 };
 use crate::playlists::{self, Item, LIST_TOP, Page, PageButton, ROW_HEIGHT, Row};
+use crate::wave::{WAVE_WIDTH, Wave};
 
 // Sizes at 100% display scaling.
 const LEFT: f32 = 16.0;
@@ -48,6 +49,9 @@ const END_GAP: f32 = (ROW_HEIGHT - ICON_SIZE) / 2.0;
 const TICK_SIZE: f32 = 10.0;
 /// The brackets in the corners of the playlist that's playing.
 const BRACKET_LENGTH: f32 = 5.0;
+/// The space on both sides of the sound wave.
+const WAVE_GAP: f32 = 7.0;
+const WAVE_LEFT: f32 = RIGHT - WAVE_GAP - WAVE_WIDTH;
 const FOLDER_NAME_LEFT: f32 = LEFT + EDGE + ICON_SIZE + 4.0;
 
 // The buttons around the list.
@@ -131,6 +135,8 @@ pub struct ListPainter {
     pub is_bar_lit: bool,
     /// Where you clicked the middle button, while that's scrolling the list.
     pub anchor: Option<(f32, f32)>,
+    /// The sound wave on the playlist that's playing.
+    pub wave: Wave,
     version: u32,
     edition: u32,
 }
@@ -243,6 +249,40 @@ impl ListPainter {
             item,
             on_play: can_play && x >= END_LEFT,
         })
+    }
+
+    /// Where the sound wave is, if it's in sight.
+    pub fn wave_space() -> Option<D2D_RECT_F> {
+        if playlists::page() != Page::List {
+            return None;
+        }
+        let row = playlists::rows().into_iter().find(|row| row.is_playing)?;
+        let top = row.top.max(LIST_TOP);
+        let bottom = (row.top + ROW_HEIGHT).min(LIST_TOP + playlists::list_height());
+        Some(area(WAVE_LEFT, top, WAVE_WIDTH, bottom - top))
+    }
+
+    /// Draws only the sound wave again, because it moves all the time and drawing
+    /// the whole list takes much longer. Says no if something is on top of it, as
+    /// then the whole list has to be drawn.
+    pub fn draw_wave(&self, canvas: &Canvas, pointed: Option<Pointed>) -> Result<bool> {
+        let has_message = (self.words.as_ref()).is_some_and(|words| words.message.is_some());
+        let rows = playlists::rows();
+        if has_message || self.anchor.is_some() || rows.iter().any(|row| row.is_dragged) {
+            return Ok(false);
+        }
+        let Some(row) = rows.into_iter().find(|row| row.is_playing) else {
+            return Ok(false);
+        };
+        if pointed.is_some_and(|pointed| pointed.item == row.item) {
+            return Ok(false); // the play button is there
+        }
+        // On a whole pixel, like the row itself.
+        let top = (row.top * canvas.scale).round() / canvas.scale;
+        canvas.fill(area(WAVE_LEFT, top, WAVE_WIDTH, ROW_HEIGHT), PLAYING)?;
+        self.wave
+            .draw(canvas, WAVE_LEFT, top + ROW_HEIGHT / 2.0, TEXT)?;
+        Ok(true)
     }
 
     /// Draws the page. `pointed` is what the mouse is on, and `solid` fades
@@ -476,6 +516,17 @@ impl ListPainter {
             } else {
                 canvas.draw_outline(tick, fade(OUTLINE, solid))?;
             }
+        } else if matches!(row.item, Item::Playlist(_))
+            && !row.is_dragged
+            && row.is_playing
+            && pointed.is_none()
+        {
+            // The mouse swaps the wave for the play button.
+            let left = WAVE_LEFT - WAVE_GAP;
+            canvas.fill(area(left, top, RIGHT - left, ROW_HEIGHT), fade(back, solid))?;
+            let middle = top + ROW_HEIGHT / 2.0;
+            self.wave
+                .draw(canvas, WAVE_LEFT, middle, fade(TEXT, solid))?;
         } else if matches!(row.item, Item::Playlist(_))
             && !row.is_dragged
             && (pointed.is_some() || row.is_selected)

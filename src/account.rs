@@ -44,8 +44,10 @@ const PLAY_PAGE: &str = "https://api.spotify.com/v1/me/player/play";
 
 const DEVICES_PAGE: &str = "https://api.spotify.com/v1/me/player/devices";
 
+const VOLUME_PAGE: &str = "https://api.spotify.com/v1/me/player/volume";
+
 /// What we ask to be allowed to do: see your playlists, find Spotify on this PC,
-/// and play something there.
+/// and play something or change the volume there.
 const PERMISSIONS: &str =
     "playlist-read-private user-read-playback-state user-modify-playback-state";
 
@@ -96,6 +98,24 @@ pub struct Playlist {
     pub uri: String,
     /// Where its cover is on the internet, or empty if it hasn't got one.
     pub cover: String,
+}
+
+/// Spotify on this PC, as something with a volume.
+pub struct Speaker {
+    /// Spotify's number for it, which can change when Spotify restarts.
+    pub id: String,
+    /// From 0 to 100.
+    pub volume: u32,
+}
+
+/// How changing the volume went.
+#[derive(Debug, PartialEq)]
+pub enum Change {
+    Done,
+    /// Spotify can't find that number any more.
+    NotReady,
+    /// You need Premium for this.
+    NotAllowed,
 }
 
 /// Signs in to Spotify, which takes until you've finished in your browser. It
@@ -262,10 +282,16 @@ pub fn play(uri: &str, waiting: impl Fn()) -> Result<()> {
 
 /// Finds Spotify's number for this PC, or `None` if Spotify isn't ready here.
 fn find_this_pc() -> Result<Option<String>> {
+    let (answer, pc_name) = get_devices()?;
+    pick_device(&answer, &pc_name)
+}
+
+/// Gets everything you have Spotify open on, and this PC's name.
+fn get_devices() -> Result<(JsonObject, String)> {
     let (status, answer) = ask(HttpMethod::Get()?, DEVICES_PAGE, None)?;
     check(status, &answer)?;
     let pc_name = std::env::var("COMPUTERNAME").unwrap_or_default();
-    pick_device(&answer, &pc_name)
+    Ok((answer, pc_name))
 }
 
 /// Picks the device with this PC's name. If none has it but there's only one
@@ -294,6 +320,50 @@ fn pick_device(answer: &JsonObject, pc_name: &str) -> Result<Option<String>> {
     } else {
         None
     })
+}
+
+/// Finds Spotify on this PC and its volume, or `None` if we can't control that.
+pub fn find_speaker() -> Result<Option<Speaker>> {
+    let (answer, pc_name) = get_devices()?;
+    pick_speaker(&answer, &pc_name)
+}
+
+fn pick_speaker(answer: &JsonObject, pc_name: &str) -> Result<Option<Speaker>> {
+    let Some(id) = pick_device(answer, pc_name)? else {
+        return Ok(None);
+    };
+    for item in answer.GetNamedArray(h!("devices"))? {
+        let device = item.GetObject()?;
+        if device.GetNamedString(h!("id")).unwrap_or_default() != id.as_str() {
+            continue;
+        }
+        let can_change = device
+            .GetNamedBoolean(h!("supports_volume"))
+            .unwrap_or(true);
+        // This is empty if Spotify doesn't know, which gives an error here.
+        let volume = device.GetNamedNumber(h!("volume_percent"));
+        if can_change && let Ok(volume) = volume {
+            let volume = volume.clamp(0.0, 100.0) as u32;
+            return Ok(Some(Speaker { id, volume }));
+        }
+    }
+    Ok(None)
+}
+
+/// Changes Spotify's own volume, from 0 to 100.
+pub fn set_volume(id: &str, volume: u32) -> Result<Change> {
+    let page = format!("{VOLUME_PAGE}?volume_percent={volume}&device_id={id}");
+    // Everything it needs is in the address, so the details stay empty.
+    let (status, answer) = ask(HttpMethod::Put()?, &page, Some("{}"))?;
+    if status == HttpStatusCode::NotFound {
+        return Ok(Change::NotReady);
+    }
+    match check(status, &answer) {
+        Err(error) if status == HttpStatusCode::Forbidden && error.code() != ENDED => {
+            Ok(Change::NotAllowed)
+        }
+        result => result.map(|()| Change::Done),
+    }
 }
 
 /// Gets a key that works for a while, or the one we already have.
@@ -622,6 +692,26 @@ mod tests {
     fn escapes_special_characters() {
         let text = form(&[("a", "x y&z"), ("b", "http://127.0.0.1:80/")]).unwrap();
         assert_eq!(text, "a=x%20y%26z&b=http%3A%2F%2F127.0.0.1%3A80%2F");
+    }
+
+    #[test]
+    fn finds_the_volume_on_this_pc() {
+        let find = |details: &str| {
+            let text = format!(
+                r#"{{"devices":[{{"id":"p","type":"Smartphone","name":"Phone","volume_percent":9}},
+                {{"id":"a","type":"Computer","name":"My-PC",{details}}}]}}"#
+            );
+            let answer = JsonObject::Parse(&HSTRING::from(text)).unwrap();
+            let speaker = pick_speaker(&answer, "MY-PC").unwrap();
+            speaker.map(|speaker| (speaker.id, speaker.volume))
+        };
+        let ours = Some(("a".to_string(), 59));
+        assert_eq!(find(r#""volume_percent":59,"supports_volume":true"#), ours);
+        assert_eq!(find(r#""volume_percent":59,"supports_volume":false"#), None);
+        assert_eq!(
+            find(r#""volume_percent":null,"supports_volume":true"#),
+            None
+        );
     }
 
     #[test]

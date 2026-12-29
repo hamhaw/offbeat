@@ -39,6 +39,7 @@ use crate::playlists::{self, Item, Page, PageButton};
 use crate::settings;
 use crate::setup::{self, Press};
 use crate::spotify_app;
+use crate::volume;
 use crate::window::{
     FADE_TIMER_MS, PANEL_CHANGED, PANEL_DRAGGED, PANEL_PRESSED, WM_MOUSELEAVE, ask_about_leaving,
     mouse_x,
@@ -56,6 +57,9 @@ const CTRL_BACKSPACE: u16 = 127;
 // Our numbers for the timers that fade the buttons, and blink the typing marker.
 const FADE_TIMER: usize = 1;
 const BLINK_TIMER: usize = 2;
+// And for the sound wave, with how often we ask for it to go off.
+const WAVE_TIMER: usize = 3;
+const WAVE_TIMER_MS: u32 = 10;
 
 /// The space between the panel and the taskbar, at 100% display scaling.
 const GAP: i32 = 8;
@@ -119,10 +123,14 @@ struct Panel {
     grip: Option<f32>,
     glide: Option<Glide>,
     held_row: Option<HeldRow>,
+    // Whether you're dragging the volume line.
+    is_turning: bool,
     // Whether this click only stopped a glide, so it shouldn't do anything else.
     skip_click: bool,
     // The first half of an emoji. Windows sends those in two parts.
     half_letter: Option<u16>,
+    // Whether the timer for the sound wave is running.
+    is_waving: bool,
 }
 
 thread_local! {
@@ -146,6 +154,7 @@ pub fn toggle(bar: HWND, taskbar: HWND, last_used: HWND, song: Option<&NowPlayin
         report(panel.painter.set_song(song));
         // Start with the whole list each time.
         playlists::start_over();
+        volume::start_over();
         let was_open = settings::remembers_playlists() && settings::were_playlists_open();
         if setup::is_connected() && (was_open || song.is_none()) {
             // With nothing playing, the playlists are what you're most likely to
@@ -197,6 +206,9 @@ pub fn scroll_distance() -> Option<f32> {
 /// so the two always match.
 pub fn draw(motion: &Motion) {
     with_panel(|panel| {
+        if panel.painter.has_song() && !panel.is_closing {
+            volume::keep_ready(panel.bar);
+        }
         if panel.painter.draw(motion)? {
             panel.show()?;
         }
@@ -261,8 +273,10 @@ impl Panel {
                 grip: None,
                 glide: None,
                 held_row: None,
+                is_turning: false,
                 skip_click: false,
                 half_letter: None,
+                is_waving: false,
             })
         }
     }
@@ -283,6 +297,7 @@ impl Panel {
     /// Starts closing. The window goes away at the end of the animation.
     fn close(&mut self) -> Result<()> {
         self.is_closing = true;
+        self.is_turning = false;
         self.grip = None;
         self.stop_glide()?;
         unsafe {
@@ -355,7 +370,23 @@ impl Panel {
         // Start quickly and slow down towards the end, like the bar's slide.
         let eased = 1.0 - (1.0 - self.shown).powi(3);
         let bottom = taskbar.top - (GAP as f32 * scale) as i32;
+        // Everything that could bring the sound wave into sight ends up here.
+        if !self.is_waving && !self.is_closing && self.painter.has_moving_wave() {
+            self.is_waving = true;
+            unsafe { SetTimer(Some(self.window), WAVE_TIMER, WAVE_TIMER_MS, None) };
+        }
         self.painter.show(bar.right, bottom, eased)
+    }
+
+    /// Moves the sound wave a little. Its timer stops as soon as there's nothing
+    /// to move, so a paused song costs nothing.
+    fn wave_step(&mut self) -> Result<()> {
+        if self.is_closing || !self.painter.has_moving_wave() {
+            self.is_waving = false;
+            return unsafe { KillTimer(Some(self.window), WAVE_TIMER) };
+        }
+        self.painter.move_wave()?;
+        self.show()
     }
 
     /// Remembers which button the mouse is on, and starts a fade if that changed.
@@ -386,6 +417,9 @@ impl Panel {
     fn mouse_moved(&mut self, x: i32, y: i32) -> Result<()> {
         if self.painter.dragged.is_some() {
             return self.drag_line(x);
+        }
+        if self.is_turning {
+            return self.drag_volume(y);
         }
         if let Some(grip) = self.grip {
             return self.drag_bar(y, grip);
@@ -435,8 +469,14 @@ impl Panel {
         self.show()
     }
 
-    /// Scrolls the playlists, if they're showing.
+    /// Changes the volume if the mouse is on it, or else scrolls the playlists if
+    /// they're showing.
     fn turn_wheel(&mut self, notches: f32) -> Result<()> {
+        let place = self.mouse_place();
+        if place.is_some_and(|(x, y)| self.painter.is_wheel_for_volume(x, y)) {
+            volume::turn_wheel(notches);
+            return self.tell_bar(PANEL_CHANGED, 0);
+        }
         if self.painter.side < 1.0 || !setup::shows_list() || self.grip.is_some() {
             return Ok(());
         }
@@ -472,8 +512,14 @@ impl Panel {
         self.redraw_list()
     }
 
-    /// Whether the mouse is on the text box right now.
-    fn is_mouse_on_text(&self) -> bool {
+    /// Moves the volume to the mouse.
+    fn drag_volume(&mut self, y: i32) -> Result<()> {
+        volume::set(self.painter.volume_at(y));
+        self.tell_bar(PANEL_CHANGED, 0)
+    }
+
+    /// Where the mouse is right now, counted from our top left corner.
+    fn mouse_place(&self) -> Option<(i32, i32)> {
         let mut mouse = POINT::default();
         let mut window = RECT::default();
         let found = unsafe {
@@ -481,8 +527,13 @@ impl Panel {
                 .and_then(|()| GetWindowRect(self.window, &mut window))
                 .is_ok()
         };
-        let (x, y) = (mouse.x - window.left, mouse.y - window.top);
-        found && self.painter.is_on_text(x, y)
+        found.then_some((mouse.x - window.left, mouse.y - window.top))
+    }
+
+    /// Whether the mouse is on the text box right now.
+    fn is_mouse_on_text(&self) -> bool {
+        self.mouse_place()
+            .is_some_and(|(x, y)| self.painter.is_on_text(x, y))
     }
 
     /// Starts or stops sending what you type to the text box.
@@ -651,7 +702,7 @@ impl Panel {
         self.tell_bar(PANEL_CHANGED, 0)
     }
 
-    /// Starts dragging, if the mouse went down on the progress line or scrollbar.
+    /// Starts dragging, if the mouse went down on a line or the scrollbar.
     fn mouse_down(&mut self, x: i32, y: i32) -> Result<()> {
         self.skip_click = self.glide.is_some();
         if self.skip_click {
@@ -661,6 +712,11 @@ impl Panel {
         self.set_typing(self.painter.is_on_text(x, y))?;
         if self.hold_row(x, y) {
             return Ok(());
+        }
+        if self.painter.is_on_volume(x, y) {
+            self.is_turning = true;
+            unsafe { SetCapture(self.window) };
+            return self.drag_volume(y);
         }
         let on_bar = self.painter.is_on_bar(x, y);
         if !on_bar && !self.painter.is_on_line(x, y) {
@@ -739,8 +795,9 @@ impl Panel {
     }
 
     /// Forgets about dragging, so the song carries on from where it was. The list
-    /// stays where you dragged it to.
+    /// and the volume stay where you dragged them to.
     fn cancel_drag(&mut self) -> Result<()> {
+        self.is_turning = false;
         self.grip = None;
         if self.held_row.take().is_some() {
             playlists::stop_dragging();
@@ -762,7 +819,8 @@ impl Panel {
         if self.glide.is_some() {
             return self.stop_glide();
         }
-        if self.painter.dragged.is_some() || self.grip.is_some() || self.held_row.is_some() {
+        let is_dragging = self.painter.dragged.is_some() || self.is_turning;
+        if is_dragging || self.grip.is_some() || self.held_row.is_some() {
             return self.cancel_drag();
         }
         if self.painter.list.is_typing {
@@ -829,6 +887,10 @@ impl Panel {
     }
 
     fn mouse_up(&mut self, x: i32, y: i32) -> Result<()> {
+        if self.is_turning {
+            self.is_turning = false;
+            return Ok(());
+        }
         if self.grip.take().is_some() {
             // You may have let go somewhere else.
             return self.point_at_bar(self.painter.is_on_bar(x, y));
@@ -1108,10 +1170,10 @@ extern "system" fn handle_message(
                 LRESULT(0)
             }
             WM_TIMER => {
-                with_panel(if wparam.0 == BLINK_TIMER {
-                    Panel::blink
-                } else {
-                    Panel::fade
+                with_panel(match wparam.0 {
+                    BLINK_TIMER => Panel::blink,
+                    WAVE_TIMER => Panel::wave_step,
+                    _ => Panel::fade,
                 });
                 LRESULT(0)
             }

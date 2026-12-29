@@ -9,7 +9,8 @@ use windows::core::Result;
 
 use crate::buttons::{BLOCK_SIZE, Button, CLOSE_LIST_ICON, OPEN_LIST_ICON, draw_button};
 use crate::canvas::{
-    BACKGROUND, Canvas, LINE_HEIGHT, MUTED, OUTLINE, PreparedLine, Shape, TEXT, area, fade,
+    BACKGROUND, Canvas, DIGIT_HEIGHT, DIVIDER, LINE_HEIGHT, MUTED, OUTLINE, PreparedLine, Shape,
+    TEXT, area, fade,
 };
 use crate::media::{NowPlaying, Played};
 use crate::paint::Motion;
@@ -17,6 +18,7 @@ use crate::playlists::{self, PageButton};
 use crate::playlists_paint::{ListPainter, Pointed};
 use crate::setup::{self, Press};
 use crate::setup_paint::SetupPainter;
+use crate::volume;
 use crate::window::BAR_WIDTH;
 
 // Sizes at 100% display scaling. "Top" is counted from the top of the panel.
@@ -42,6 +44,17 @@ const TEXT_SIZE: f32 = 11.0;
 const LIST_BUTTON_TOP: f32 = 16.0;
 const HEADING_TOP: f32 = 23.0;
 const COVER_TOP: f32 = 52.0;
+
+// The volume: a line as tall as the cover, to the right of it, with a small
+// number underneath.
+const VOLUME_LEFT: f32 = RIGHT + 7.0;
+const VOLUME_WIDTH: f32 = 2.0;
+const VOLUME_TOP: f32 = COVER_TOP;
+const VOLUME_BOTTOM: f32 = COVER_TOP + ROOM;
+/// How far above and below the line still counts as being on it.
+const VOLUME_REACH: f32 = 6.0;
+const NUMBER_TOP: f32 = VOLUME_BOTTOM + 4.0;
+
 const TITLE_TOP: f32 = 262.0;
 const ARTIST_TOP: f32 = 284.0;
 const ALBUM_TOP: f32 = 302.0;
@@ -90,6 +103,7 @@ struct Look {
     side_open: bool,
     setup_version: u32,
     list_version: u32,
+    volume: Option<f32>,
     pointed: Option<Press>,
 }
 
@@ -114,6 +128,8 @@ pub struct PanelPainter {
     /// The setup button under the mouse, if there is one.
     pub pointed: Option<Press>,
     pub list: ListPainter,
+    // Whether music is playing, and not paused.
+    is_playing: bool,
     /// Where the mouse is in the window, if it's there.
     pub mouse: Option<(i32, i32)>,
     // How many real pixels are cut off the left of the picture, and off the top.
@@ -121,7 +137,8 @@ pub struct PanelPainter {
     cut_top: i32,
     // For putting each frame together while the panel opens or closes. The real
     // picture stays as it is, so that the song can still change meanwhile.
-    opening: Option<Canvas>, // The playlists' side, drawn once and kept only while it slides. The numbers
+    opening: Option<Canvas>,
+    // The playlists' side, drawn once and kept only while it slides. The numbers
     // are the versions that it shows.
     side_picture: Option<((u32, u32), ID2D1Bitmap)>,
     // What the picture shows now, or `None` if it needs drawing again.
@@ -149,6 +166,7 @@ impl PanelPainter {
             setup: SetupPainter::default(),
             pointed: None,
             list: ListPainter::default(),
+            is_playing: false,
             mouse: None,
             side_picture: None,
             drawn: None,
@@ -161,6 +179,7 @@ impl PanelPainter {
     pub fn set_song(&mut self, song: Option<&NowPlaying>) -> Result<()> {
         self.drawn = None;
         self.buttons.clear();
+        self.is_playing = song.is_some_and(|song| song.is_playing);
         let Some(song) = song else {
             self.current = None;
             self.dragged = None;
@@ -222,6 +241,7 @@ impl PanelPainter {
             side_open: self.side_open,
             setup_version: setup::version(),
             list_version: playlists::version(),
+            volume: volume::level(),
             pointed: self.pointed,
         };
         if motion.change.is_none() && self.drawn.as_ref() == Some(&look) {
@@ -246,6 +266,7 @@ impl PanelPainter {
             }
             self.canvas
                 .draw_text_right("Now playing", TEXT_SIZE, RIGHT, HEADING_TOP, MUTED)?;
+            self.draw_volume()?;
             self.draw_list_button()?;
             if !self.has_song() {
                 return self.draw_no_song();
@@ -321,6 +342,29 @@ impl PanelPainter {
         } else {
             self.setup.prepare(&self.canvas)
         }
+    }
+
+    /// Whether the sound wave has to move: it's in sight, and the music is playing
+    /// or only just stopped.
+    pub fn has_moving_wave(&self) -> bool {
+        self.side == 1.0
+            && setup::shows_list()
+            && self.list.wave.is_moving(self.is_playing)
+            && ListPainter::wave_space().is_some()
+    }
+
+    /// Does the next step of the sound wave, and draws only that.
+    pub fn move_wave(&mut self) -> Result<()> {
+        self.list.wave.step(self.is_playing);
+        let Some(space) = ListPainter::wave_space() else {
+            return Ok(());
+        };
+        self.canvas.draw_part(space, || {
+            if self.list.draw_wave(&self.canvas, self.row_under_mouse())? {
+                return Ok(());
+            }
+            self.draw_side()
+        })
     }
 
     /// Works out which playlist is under the mouse, if any.
@@ -405,6 +449,31 @@ impl PanelPainter {
         self.setup.press_at(x, y)
     }
 
+    /// Whether there's a volume to change.
+    fn has_volume(&self) -> bool {
+        self.has_song() && volume::level().is_some()
+    }
+
+    /// Checks whether turning the mouse wheel here is for the volume. The number
+    /// counts too, as it's part of the same thing.
+    pub fn is_wheel_for_volume(&self, x: i32, y: i32) -> bool {
+        let (x, y) = self.on_picture(x, y);
+        let on_number = x > RIGHT && (NUMBER_TOP..=NUMBER_TOP + DIGIT_HEIGHT).contains(&y);
+        self.has_volume() && (on_number || is_by_cover(x, y))
+    }
+
+    /// Checks whether this spot is on the volume line.
+    pub fn is_on_volume(&self, x: i32, y: i32) -> bool {
+        let (x, y) = self.on_picture(x, y);
+        self.has_volume() && is_by_cover(x, y)
+    }
+
+    /// The volume that this place on the line is for, from 0 to 100.
+    pub fn volume_at(&self, y: i32) -> f32 {
+        let y = self.height_at(y);
+        ((VOLUME_BOTTOM - y) / (VOLUME_BOTTOM - VOLUME_TOP)).clamp(0.0, 1.0) * 100.0
+    }
+
     /// Checks whether this spot, in real pixels, is on the progress line.
     pub fn is_on_line(&self, x: i32, y: i32) -> bool {
         let (x, y) = self.on_picture(x, y);
@@ -418,7 +487,7 @@ impl PanelPainter {
         ((x - LEFT) / ROOM).clamp(0.0, 1.0)
     }
 
-    fn has_song(&self) -> bool {
+    pub fn has_song(&self) -> bool {
         !self.buttons.is_empty()
     }
 
@@ -447,6 +516,41 @@ impl PanelPainter {
         let left = (LEFT + (ROOM - label.width) / 2.0).round();
         let top = OPEN_TOP + (BLOCK_SIZE - LINE_HEIGHT) / 2.0;
         canvas.draw_paragraph(&label, left, top, BACKGROUND)
+    }
+
+    /// Draws the volume, unless we can't change it. That could be because you
+    /// haven't signed in, for example.
+    fn draw_volume(&self) -> Result<()> {
+        let canvas = &self.canvas;
+        let Some(level) = volume::level().filter(|_| self.has_song()) else {
+            return Ok(());
+        };
+        // It fills up from the bottom.
+        let height = VOLUME_BOTTOM - VOLUME_TOP;
+        let end = (VOLUME_BOTTOM - height * level / 100.0).round();
+        let line = area(VOLUME_LEFT, VOLUME_TOP, VOLUME_WIDTH, height);
+        canvas.fill(line, DIVIDER)?;
+        canvas.fill(
+            area(VOLUME_LEFT, end, VOLUME_WIDTH, VOLUME_BOTTOM - end),
+            TEXT,
+        )?;
+        // The same marker as on the progress line, but lying down.
+        let left = VOLUME_LEFT + (VOLUME_WIDTH - MARKER_HEIGHT + 1.0) / 2.0;
+        let top = end - (MARKER_WIDTH - 1.0) / 2.0;
+        canvas.fill(area(left, top, MARKER_HEIGHT - 1.0, MARKER_WIDTH), TEXT)?;
+        let middle = VOLUME_LEFT + VOLUME_WIDTH / 2.0;
+        let number = format!("{level:.0}"); // no digits after the point
+        canvas.draw_tiny_number(&number, middle, NUMBER_TOP, TEXT)
+    }
+
+    /// Draws the marker on a line. Its middle goes at the end of the bright part,
+    /// on a whole pixel.
+    fn draw_marker(&self, left: f32, right: f32, top: f32, share: f32) -> Result<()> {
+        let middle = (left + (right - left) * share).round();
+        let left = middle - (MARKER_WIDTH - 1.0) / 2.0;
+        let top = top - (MARKER_HEIGHT - 1.0) / 2.0;
+        self.canvas
+            .fill(area(left, top, MARKER_WIDTH, MARKER_HEIGHT), TEXT)
     }
 
     /// Draws the button that slides the playlists out. It's always there.
@@ -588,16 +692,19 @@ impl PanelPainter {
         };
         canvas.draw_progress(LEFT, RIGHT, PROGRESS_TOP, share)?;
         if self.on_line || self.dragged.is_some() {
-            // Its middle goes at the end of the played part, on a whole pixel.
-            let middle = (LEFT + ROOM * share).round();
-            let left = middle - (MARKER_WIDTH - 1.0) / 2.0;
-            let top = PROGRESS_TOP - (MARKER_HEIGHT - 1.0) / 2.0;
-            canvas.fill(area(left, top, MARKER_WIDTH, MARKER_HEIGHT), TEXT)?;
+            self.draw_marker(LEFT, RIGHT, PROGRESS_TOP, share)?;
         }
         let (now, end) = (clock(seconds), clock(played.length));
         canvas.draw_text(&now, TEXT_SIZE, LEFT, TIMES_TOP, MUTED)?;
         canvas.draw_text_right(&end, TEXT_SIZE, RIGHT, TIMES_TOP, MUTED)
     }
+}
+
+/// Checks whether this place is on the volume line. The whole edge of the panel
+/// counts, as the line is thin.
+fn is_by_cover(x: f32, y: f32) -> bool {
+    let down = VOLUME_TOP - VOLUME_REACH..=VOLUME_BOTTOM + VOLUME_REACH;
+    x > RIGHT && x < PANEL_WIDTH as f32 && down.contains(&y)
 }
 
 /// Where a button's block goes, from its number in `PANEL_BUTTONS`.

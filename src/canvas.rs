@@ -21,8 +21,8 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_TEXT_METRICS,
-    DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_FONT_WEIGHT_DEMI_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_LINE_SPACING_METHOD_UNIFORM,
+    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory5,
     IDWriteFontCollection1, IDWriteTextFormat, IDWriteTextLayout1,
 };
@@ -64,6 +64,9 @@ const ICON_THICKNESS: f32 = 1.4;
 /// The size of longer text, and from one of its lines to the next.
 const PARAGRAPH_SIZE: f32 = 11.0;
 pub const LINE_HEIGHT: f32 = 18.0;
+/// The size of tiny numbers, and how tall their digits end up.
+const TINY_SIZE: f32 = 9.0;
+pub const DIGIT_HEIGHT: f32 = 7.0;
 /// How far down each line the letters stand.
 const LETTERS_BOTTOM: f32 = 13.0;
 
@@ -604,6 +607,36 @@ impl Canvas {
         // The space after the last letter doesn't count.
         let width = width_of(&layout)? - size * LETTER_SPACING;
         self.draw_layout(&layout, right - width, top, color)
+    }
+
+    /// Draws a tiny number with its middle at `middle`. This uses Windows' own
+    /// font, because ours is too wide and gets blurry at this size.
+    pub fn draw_tiny_number(
+        &self,
+        number: &str,
+        middle: f32,
+        top: f32,
+        color: D2D1_COLOR_F,
+    ) -> Result<()> {
+        // How far down the bottom of the digits is, with some room above them.
+        let bottom = DIGIT_HEIGHT + 3.0;
+        let format = unsafe {
+            let format = self.writer.CreateTextFormat(
+                w!("Segoe UI"),
+                None, // look for it in Windows' fonts
+                DWRITE_FONT_WEIGHT_DEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                TINY_SIZE,
+                w!("en-gb"),
+            )?;
+            format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 12.0, bottom)?;
+            format
+        };
+        let layout = self.place_letters(number, &format, TINY_SIZE, self.width, 0.0)?;
+        // Start on a whole pixel, so that it doesn't get any blurrier.
+        let left = (middle - width_of(&layout)? / 2.0).round();
+        self.draw_layout(&layout, left, top + DIGIT_HEIGHT - bottom, color)
     }
 
     fn draw_layout(
