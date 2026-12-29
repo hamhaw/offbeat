@@ -98,4 +98,4 @@ Offbeat is free to use, change and share, under the [MIT licence](LICENSE).
 
 ---
 
-Offbeat isn't made by Spotify or connected to it. Spotify is a trademark of Spotify AB. The font is [Geist Mono](https://github.com/vercel/geist-font), under [its own licence](assets/GeistMono-LICENSE.txt).
+Offbeat isn't made by Spotify or connected to it. Spotify is a trademark of Spotify AB, and so is its logo, which isn't covered by Offbeat's licence. The font is [Geist Mono](https://github.com/vercel/geist-font), under [its own licence](assets/GeistMono-LICENSE.txt).

@@ -68,6 +68,8 @@ const GAP: i32 = 8;
 const OPEN_SECONDS: f32 = 0.22;
 /// How long the playlists take to slide out or back in.
 const SIDE_SECONDS: f32 = 0.22;
+/// How long Spotify's logo takes to slide in once we're connected.
+const LOGO_SECONDS: f32 = 0.35;
 
 /// How far from the middle click the mouse can be without scrolling.
 const STILL_ZONE: f32 = 8.0;
@@ -209,6 +211,11 @@ pub fn draw(motion: &Motion) {
         if panel.painter.has_song() && !panel.is_closing {
             volume::keep_ready(panel.bar);
         }
+        // We may have just connected, or stopped being connected.
+        let logo = panel.painter.wants_logo() as u8 as f32;
+        if panel.painter.logo_in != logo && !panel.is_closing {
+            panel.animate()?;
+        }
         if panel.painter.draw(motion)? {
             panel.show()?;
         }
@@ -337,15 +344,33 @@ impl Panel {
         if is_scrolling && !side_moved && side > 0.0 {
             self.painter.redraw_side()?;
         }
-        if is_scrolling || side_moved || shown != self.shown {
+        let has_logo = self.painter.wants_logo();
+        // While the panel is opening or closing, you wouldn't see it properly.
+        let logo_in = if self.shown == 1.0 && !self.is_closing {
+            step_towards(self.painter.logo_in, has_logo, seconds / LOGO_SECONDS)
+        } else {
+            self.painter.logo_in
+        };
+        let is_logo_moving = logo_in != self.painter.logo_in;
+        if is_logo_moving {
+            self.painter.logo_in = logo_in;
+            self.painter.redraw_heading()?;
+        }
+        let is_volume_moving = volume::glide_step(seconds);
+        if is_volume_moving {
+            self.painter.redraw_volume()?;
+        }
+        let is_part_moving = is_logo_moving || is_volume_moving;
+        if is_scrolling || side_moved || is_part_moving || shown != self.shown {
             self.shown = shown;
             self.show()?;
         }
 
+        let logo_done = logo_in == if has_logo { 1.0 } else { 0.0 };
         let side_done = side == if side_open { 1.0 } else { 0.0 };
         let is_dragging = self.held_row.as_ref().is_some_and(|held| held.has_moved);
-        let is_still = !is_scrolling && self.glide.is_none() && !is_dragging;
-        if shown == 1.0 && !self.is_closing && side_done && is_still {
+        let is_still = !is_scrolling && !is_volume_moving && self.glide.is_none() && !is_dragging;
+        if shown == 1.0 && !self.is_closing && side_done && logo_done && is_still {
             return Ok(());
         }
         unsafe {
@@ -475,7 +500,7 @@ impl Panel {
         let place = self.mouse_place();
         if place.is_some_and(|(x, y)| self.painter.is_wheel_for_volume(x, y)) {
             volume::turn_wheel(notches);
-            return self.tell_bar(PANEL_CHANGED, 0);
+            return self.animate();
         }
         if self.painter.side < 1.0 || !setup::shows_list() || self.grip.is_some() {
             return Ok(());
@@ -961,7 +986,7 @@ impl Panel {
             self.painter.list.lit_button = self.painter.page_button_at(x, y);
             return self.tell_bar(PANEL_CHANGED, 0);
         }
-        if self.painter.is_on_open(x, y) {
+        if self.painter.is_on_open(x, y) || self.painter.is_on_logo(x, y) {
             // This can take a moment, so don't make the panel wait.
             thread::spawn(|| report(spotify_app::open()));
             return Ok(());

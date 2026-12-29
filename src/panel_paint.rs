@@ -4,6 +4,7 @@
 // right. The left one stays cut off until you slide it out.
 
 use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::core::Result;
 
@@ -43,6 +44,18 @@ const TEXT_SIZE: f32 = 11.0;
 
 const LIST_BUTTON_TOP: f32 = 16.0;
 const HEADING_TOP: f32 = 23.0;
+
+/// Spotify's own icon, which their rules want next to anything that comes from
+/// them. It has to stay as it is: at least 21 pixels wide, with half of that
+/// empty around it, and never stretched, turned or in another colour.
+static LOGO: &[u8] = include_bytes!("../assets/spotify-icon.png");
+/// This leaves a bit more than 21, as the file has a thin empty edge.
+const LOGO_SIZE: f32 = 22.0;
+const LOGO_TOP: f32 = 19.0;
+/// How far the heading moves over to make room for it.
+const LOGO_ROOM: f32 = LOGO_SIZE + 11.0;
+/// The part of the panel that both of them move in.
+const HEADING_SPACE: D2D_RECT_F = area(LEFT + 40.0, 17.0, PANEL_WIDTH as f32 - LEFT - 40.0, 26.0);
 const COVER_TOP: f32 = 52.0;
 
 // The volume: a line as tall as the cover, to the right of it, with a small
@@ -124,6 +137,9 @@ pub struct PanelPainter {
     pub side_open: bool,
     /// How far out they are so far, from 0 to 1.
     pub side: f32,
+    logo: Option<ID2D1Bitmap>,
+    /// How far in Spotify's logo has slid, from 0 to 1.
+    pub logo_in: f32,
     setup: SetupPainter,
     /// The setup button under the mouse, if there is one.
     pub pointed: Option<Press>,
@@ -151,6 +167,10 @@ impl PanelPainter {
     pub fn new(window: HWND) -> Result<PanelPainter> {
         let canvas = Canvas::new(window)?;
         Ok(PanelPainter {
+            logo: canvas.prepare_cover(LOGO, LOGO_SIZE)?,
+            // If we're already connected, it's there from the start. It only slides
+            // in when that happens while the panel is open.
+            logo_in: setup::has_answered() as u8 as f32,
             cut: (SIDE_WIDTH * canvas.scale).round() as i32,
             canvas,
             cut_top: 0,
@@ -264,8 +284,7 @@ impl PanelPainter {
             } else {
                 self.draw_side()?;
             }
-            self.canvas
-                .draw_text_right("Now playing", TEXT_SIZE, RIGHT, HEADING_TOP, MUTED)?;
+            self.draw_heading()?;
             self.draw_volume()?;
             self.draw_list_button()?;
             if !self.has_song() {
@@ -518,6 +537,53 @@ impl PanelPainter {
         canvas.draw_paragraph(&label, left, top, BACKGROUND)
     }
 
+    /// Whether Spotify's logo belongs at the top. Until we're connected, we don't
+    /// use Spotify's service. Everything we show comes from Windows instead.
+    pub fn wants_logo(&self) -> bool {
+        setup::has_answered()
+    }
+
+    /// Checks whether this spot is on Spotify's logo.
+    pub fn is_on_logo(&self, x: i32, y: i32) -> bool {
+        let (x, y) = self.on_picture(x, y);
+        let across = RIGHT - LOGO_SIZE..=RIGHT;
+        let down = LOGO_TOP..=LOGO_TOP + LOGO_SIZE;
+        self.logo_in == 1.0 && across.contains(&x) && down.contains(&y)
+    }
+
+    /// Draws only the heading again, for while the logo slides in or out.
+    pub fn redraw_heading(&self) -> Result<()> {
+        self.canvas.draw_part(HEADING_SPACE, || self.draw_heading())
+    }
+
+    /// Draws the heading. As Spotify's logo slides in from the edge, the words
+    /// move over to make room.
+    fn draw_heading(&self) -> Result<()> {
+        // Start quickly and slow down towards the end, like the other slides.
+        let eased = 1.0 - (1.0 - self.logo_in).powi(3);
+        let right = RIGHT - LOGO_ROOM * eased;
+        self.canvas
+            .draw_text_right("Now playing", TEXT_SIZE, right, HEADING_TOP, MUTED)?;
+        if let Some(logo) = &self.logo
+            && eased > 0.0
+        {
+            // It starts just outside the panel, where it can't be seen.
+            let start = PANEL_WIDTH as f32;
+            let left = start + (RIGHT - LOGO_SIZE - start) * eased;
+            let place = area(left, LOGO_TOP, LOGO_SIZE, LOGO_SIZE);
+            self.canvas.draw_bitmap(logo, place, 1.0);
+        }
+        Ok(())
+    }
+
+    /// Draws only the volume again, for while its line glides.
+    pub fn redraw_volume(&self) -> Result<()> {
+        let top = VOLUME_TOP - VOLUME_REACH;
+        let height = NUMBER_TOP + DIGIT_HEIGHT + 2.0 - top;
+        let strip = area(RIGHT, top, self.canvas.width - RIGHT, height);
+        self.canvas.draw_part(strip, || self.draw_volume())
+    }
+
     /// Draws the volume, unless we can't change it. That could be because you
     /// haven't signed in, for example.
     fn draw_volume(&self) -> Result<()> {
@@ -527,7 +593,12 @@ impl PanelPainter {
         };
         // It fills up from the bottom.
         let height = VOLUME_BOTTOM - VOLUME_TOP;
-        let end = (VOLUME_BOTTOM - height * level / 100.0).round();
+        let shown = volume::shown();
+        let mut end = VOLUME_BOTTOM - height * shown / 100.0;
+        // Whole pixels are sharpest, but parts of them make it glide smoothly.
+        if shown == level {
+            end = end.round();
+        }
         let line = area(VOLUME_LEFT, VOLUME_TOP, VOLUME_WIDTH, height);
         canvas.fill(line, DIVIDER)?;
         canvas.fill(

@@ -88,6 +88,9 @@ struct Setup {
     message: String,
     copied: bool,
     is_checking: bool,
+    // Whether Spotify has let us in since the app started. A sign-in that we
+    // saved earlier may not work any more, so having one isn't enough.
+    has_answered: bool,
     // How many playlists we found, once they've loaded.
     playlists: Option<usize>,
     // Tells the work we started last to give up.
@@ -116,9 +119,25 @@ pub fn is_busy() -> bool {
     SETUP.with_borrow(|setup| !matches!(setup.page, Page::Start | Page::Connected))
 }
 
-/// Whether you've signed in to Spotify.
+/// Whether you've signed in to Spotify, now or earlier. Spotify may not have
+/// answered us yet.
 pub fn is_connected() -> bool {
     SETUP.with_borrow(|setup| setup.page == Page::Connected)
+}
+
+/// Whether we're really connected: you've signed in, and Spotify has answered.
+pub fn has_answered() -> bool {
+    SETUP.with_borrow(Setup::is_online)
+}
+
+/// Notes that Spotify has answered something else we asked, like the volume.
+pub fn note_answer() {
+    SETUP.with_borrow_mut(|setup| {
+        if !setup.has_answered {
+            setup.has_answered = true;
+            setup.version += 1;
+        }
+    });
 }
 
 /// Whether your playlists are here, so they show instead of a page.
@@ -133,6 +152,7 @@ pub fn sign_in_again(message: String) {
     SETUP.with_borrow_mut(|setup| {
         setup.version += 1;
         setup.go_to(Page::SignIn);
+        setup.has_answered = false;
         setup.playlists = None;
         setup.message = message;
     });
@@ -189,11 +209,16 @@ impl Setup {
             message: String::new(),
             copied: false,
             is_checking: false,
+            has_answered: false,
             playlists: None,
             stop: Arc::default(),
             news: None,
             version: 0,
         }
+    }
+
+    fn is_online(&self) -> bool {
+        self.page == Page::Connected && self.has_answered
     }
 
     fn go_to(&mut self, page: Page) {
@@ -275,14 +300,19 @@ impl Setup {
                 self.client_id = id;
                 self.go_to(Page::SignIn);
             }
-            News::SignedIn => self.press(Press::LoadPlaylists, bar),
+            News::SignedIn => {
+                self.has_answered = true;
+                self.press(Press::LoadPlaylists, bar);
+            }
             News::Playlists(list) => {
+                self.has_answered = true;
                 self.playlists = Some(list.len());
                 playlists::fill(list, bar);
             }
             News::Failed { ended, message } => {
                 // Both of these mean that you need the Sign in button again.
                 if ended || self.page == Page::Waiting {
+                    self.has_answered = false;
                     self.go_to(Page::SignIn);
                 }
                 self.is_checking = false;
@@ -396,7 +426,12 @@ impl Setup {
                 Part::Footer(back_to(Page::SignIn), None),
             ]),
             Page::Connected => {
-                parts.extend([Part::Heading("Playlists", ""), title("Connected")]);
+                let state = match (self.has_answered, self.message.is_empty()) {
+                    (true, _) => "Connected",
+                    (false, true) => "Connecting",
+                    (false, false) => "Not connected",
+                };
+                parts.extend([Part::Heading("Playlists", ""), title(state)]);
                 if !self.message.is_empty() {
                     parts.push(text(&self.message));
                     parts.push(Part::Space(16.0));
@@ -441,6 +476,22 @@ mod tests {
     fn starts_where_it_should() {
         assert_eq!(Setup::new(None).page, Page::Start);
         assert_eq!(Setup::new(Some("id".into())).page, Page::Connected);
+    }
+
+    #[test]
+    fn a_saved_sign_in_is_not_a_connection_yet() {
+        let mut setup = Setup::new(Some("id".into()));
+        assert!(!setup.is_online());
+        let message = "No internet".into();
+        let ended = false;
+        setup.hear(News::Failed { ended, message }, HWND::default());
+        assert!(!setup.is_online());
+        setup.hear(News::Playlists(Vec::new()), HWND::default());
+        assert!(setup.is_online());
+        let message = "Sign in again".into();
+        let ended = true;
+        setup.hear(News::Failed { ended, message }, HWND::default());
+        assert!(!setup.is_online());
     }
 
     #[test]

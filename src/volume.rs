@@ -21,6 +21,11 @@ use crate::window::{ACCOUNT_NEWS, notifier};
 
 /// How much one notch of the mouse wheel changes it.
 const NOTCH: f32 = 5.0;
+/// How quickly the line glides there. Higher is faster, and this takes a bit over
+/// a tenth of a second.
+const GLIDE_PULL: f32 = 30.0;
+/// This close counts as being there.
+const CLOSE_ENOUGH: f32 = 0.1;
 
 /// The space between two changes. Dragging makes a lot of them, and Spotify stops
 /// answering apps that ask too often.
@@ -44,6 +49,8 @@ enum Wanted {
 enum News {
     /// The volume now, or `None` if we can't control it.
     Is(Option<u32>),
+    /// Spotify didn't answer, so there's no volume to show.
+    NoAnswer,
     /// Spotify wouldn't change it to `tried`, so it's still at `now`.
     Refused { tried: u32, now: Option<u32> },
     /// You have to sign in again.
@@ -54,6 +61,8 @@ enum News {
 struct Volume {
     // From 0 to 100, or `None` while there's nothing to show.
     level: Option<f32>,
+    // Where the line is. After turning the wheel, it's on its way to `level`.
+    shown: f32,
     // Whether we've asked Spotify since the panel opened.
     has_asked: bool,
     // When you last changed it here.
@@ -72,6 +81,16 @@ pub fn level() -> Option<f32> {
         return None;
     }
     VOLUME.with_borrow(|volume| volume.level)
+}
+
+/// Where the volume line is now. It's a bit behind `level` while it glides.
+pub fn shown() -> f32 {
+    VOLUME.with_borrow(|volume| volume.shown)
+}
+
+/// Glides a little further. Says whether the line moved.
+pub fn glide_step(seconds: f32) -> bool {
+    VOLUME.with_borrow_mut(|volume| volume.glide(seconds))
 }
 
 /// Makes `keep_ready` ask again, as you may have changed it in Spotify.
@@ -112,11 +131,17 @@ pub fn keep_ready(bar: HWND) {
     });
 }
 
-/// Changes the volume to this, from 0 to 100.
+/// Changes the volume to this, from 0 to 100. The line goes there straight away,
+/// so that it stays under the mouse.
 pub fn set(level: f32) {
-    VOLUME.with_borrow_mut(|volume| volume.set(level));
+    VOLUME.with_borrow_mut(|volume| {
+        volume.set(level);
+        volume.arrive();
+    });
 }
 
+/// Changes the volume by this many notches. The line glides there, as long as
+/// `glide_step` gets called.
 pub fn turn_wheel(notches: f32) {
     VOLUME.with_borrow_mut(|volume| {
         if let Some(level) = volume.level {
@@ -127,13 +152,18 @@ pub fn turn_wheel(notches: f32) {
 
 /// Deals with what the thread has found out. The bar calls this.
 pub fn receive() {
+    let mut has_answered = false;
     let ended = VOLUME.with_borrow_mut(|volume| {
         let news: Vec<News> = match &volume.work {
             Some((_, news)) => news.try_iter().collect(),
             None => Vec::new(),
         };
+        has_answered = news.iter().any(|news| matches!(news, News::Is(_)));
         news.into_iter().filter_map(|news| volume.hear(news)).last()
     });
+    if has_answered {
+        setup::note_answer();
+    }
     if let Some(message) = ended {
         clear();
         setup::sign_in_again(message);
@@ -157,14 +187,36 @@ impl Volume {
         }
     }
 
+    /// Moves the line to where it should be.
+    fn arrive(&mut self) {
+        self.shown = self.level.unwrap_or_default();
+    }
+
+    fn glide(&mut self, seconds: f32) -> bool {
+        let Some(level) = self.level.filter(|level| *level != self.shown) else {
+            return false;
+        };
+        // Go a part of the way that's left, so that it slows down as it arrives.
+        self.shown += (level - self.shown) * (1.0 - (-GLIDE_PULL * seconds).exp());
+        if (level - self.shown).abs() < CLOSE_ENOUGH {
+            self.arrive();
+        }
+        true
+    }
+
     /// Takes in some news. Gives back a message if you have to sign in again.
     fn hear(&mut self, news: News) -> Option<String> {
         match news {
+            News::NoAnswer => {
+                self.level = None;
+                self.arrive();
+            }
             News::Is(now) => {
                 // If you changed it while we were asking, this is out of date.
                 let is_old = (self.changed).is_some_and(|when| when.elapsed() < SETTLE_TIME);
                 if !is_old {
                     self.level = now.map(|now| now as f32);
+                    self.arrive();
                 }
             }
             News::Refused { tried, now } => {
@@ -174,6 +226,7 @@ impl Volume {
                     .is_some_and(|level| level.round() as u32 == tried)
                 {
                     self.level = now.map(|now| now as f32);
+                    self.arrive();
                 }
             }
             News::Ended(message) => return Some(message),
@@ -194,7 +247,7 @@ fn work(inbox: &Receiver<Wanted>, tell: impl Fn(News)) {
                     speaker = found;
                 }
                 // Nobody asked for this, so go without instead of complaining.
-                Err(_) => tell(News::Is(None)),
+                Err(_) => tell(News::NoAnswer),
             }
             continue;
         };
@@ -280,6 +333,21 @@ mod tests {
         assert_eq!(newest(inbox.try_iter()), Some(100));
         volume.set(99.8); // still 100 to Spotify
         assert_eq!(newest(inbox.try_iter()), None);
+    }
+
+    #[test]
+    fn glides_there_without_going_past() {
+        let (mut volume, _inbox) = at(50.0);
+        volume.arrive();
+        assert!(!volume.glide(0.003));
+        volume.set(55.0);
+        let mut steps = 0;
+        while volume.glide(0.003) {
+            assert!(volume.shown > 50.0 && volume.shown <= 55.0);
+            steps += 1;
+        }
+        assert_eq!(volume.shown, 55.0);
+        assert!((30..70).contains(&steps)); // about 0.1 to 0.2 seconds
     }
 
     #[test]

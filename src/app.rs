@@ -34,6 +34,8 @@ const MENU_WANTED: u32 = WM_APP + 2;
 
 /// How many pieces of mouse and keyboard news to handle in one go.
 const MOST_INPUT: u32 = 100;
+/// And how many timers. That's enough for everything that can move at once.
+const MOST_TIMERS: usize = 4;
 
 /// Our number for the timer that tries to open the bar again, and how long it
 /// waits each time.
@@ -101,23 +103,34 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
-/// Deals with any mouse and keyboard news that's waiting.
+/// Deals with any mouse and keyboard news that's waiting, and with timers that have
+/// gone off.
 ///
 /// Windows gives us the messages we send ourselves first. An animation sends one
 /// for every frame, so without this, the mouse would have to wait until it ends.
+/// So would everything that uses a timer, like a long title that's moving.
 pub fn handle_waiting_input() {
     let mut message = MSG::default();
     // Don't let a very busy mouse hold up the animation either.
     for _ in 0..MOST_INPUT {
         unsafe {
             if !PeekMessageW(&mut message, None, 0, 0, PM_REMOVE | PM_QS_INPUT).as_bool() {
-                return;
+                break;
             }
             if message.message == WM_QUIT {
                 PostQuitMessage(0); // leave it for the main loop
                 return;
             }
             let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    for _ in 0..MOST_TIMERS {
+        unsafe {
+            // This asks for nothing but timers.
+            if !PeekMessageW(&mut message, None, WM_TIMER, WM_TIMER, PM_REMOVE).as_bool() {
+                return;
+            }
             DispatchMessageW(&message);
         }
     }
@@ -276,5 +289,36 @@ extern "system" fn handle_message(
             // Let Windows deal with everything else in its usual way.
             _ => DefWindowProcW(window, message, wparam, lparam),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::time::Duration;
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+    thread_local! {
+        static TIMES: Cell<u32> = const { Cell::new(0) };
+    }
+
+    extern "system" fn went_off(_: HWND, _: u32, _: usize, _: u32) {
+        TIMES.set(TIMES.get() + 1);
+    }
+
+    #[test]
+    fn timers_go_off_during_an_animation() {
+        unsafe {
+            let timer = SetTimer(None, 0, 10, Some(went_off));
+            for _ in 0..60 {
+                // An animation always has its next message waiting already.
+                PostMessageW(None, WM_APP, WPARAM(0), LPARAM(0)).unwrap();
+                std::thread::sleep(Duration::from_millis(3));
+                handle_waiting_input();
+            }
+            KillTimer(None, timer).unwrap();
+        }
+        assert!(TIMES.get() >= 5, "only {}", TIMES.get());
     }
 }
