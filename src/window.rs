@@ -810,6 +810,14 @@ pub fn repaint_bar() {
     with_bar(Bar::paint);
 }
 
+/// Draws the bar again after you've changed Windows' colours.
+pub fn recolor_bar() {
+    with_bar(|bar| {
+        bar.painter.update_colors();
+        bar.paint()
+    });
+}
+
 /// Runs `action` on the bar, if it's open.
 fn with_bar(action: impl FnOnce(&mut Bar) -> Result<()>) {
     BAR.with_borrow_mut(|bar| {

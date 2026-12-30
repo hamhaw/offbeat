@@ -19,7 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_QS_INPUT, PM_REMOVE, PeekMessageW, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
     TPM_BOTTOMALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -29,12 +30,14 @@ use crate::settings;
 use crate::setup;
 use crate::startup;
 use crate::update;
-use crate::window::{close_bar, open_bar, repaint_bar};
+use crate::window::{close_bar, open_bar, recolor_bar, repaint_bar};
 
 /// Our own message for "the icon was clicked, so open the menu".
 const MENU_WANTED: u32 = WM_APP + 2;
 /// And for "there's something new about updates".
 pub const UPDATE_NEWS: u32 = WM_APP + 3;
+/// And for "Windows' colours may have changed".
+const COLORS_CHANGED: u32 = WM_APP + 4;
 
 /// How many pieces of mouse and keyboard news to handle in one go.
 const MOST_INPUT: u32 = 100;
@@ -292,6 +295,21 @@ extern "system" fn handle_message(
                     setup::redraw();
                     repaint_bar();
                 }
+                LRESULT(0)
+            }
+            // One of Windows' settings changed. The bar might be busy at this very
+            // moment, so leave ourselves a message instead.
+            WM_SETTINGCHANGE => {
+                report(PostMessageW(
+                    Some(window),
+                    COLORS_CHANGED,
+                    WPARAM(0),
+                    LPARAM(0),
+                ));
+                LRESULT(0)
+            }
+            COLORS_CHANGED => {
+                recolor_bar();
                 LRESULT(0)
             }
             MENU_WANTED => {

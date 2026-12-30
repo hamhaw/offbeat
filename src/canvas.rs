@@ -59,6 +59,57 @@ pub const OUTLINE: D2D1_COLOR_F = color(0x6d6c69);
 // The part of the progress line that hasn't played yet.
 pub const DIVIDER: D2D1_COLOR_F = color(0x44454b);
 
+/// The colours for one window. The panel brings its own background, but the bar
+/// has to go with whatever colour the taskbar is.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Colors {
+    /// What every new picture starts with.
+    behind: D2D1_COLOR_F,
+    pub text: D2D1_COLOR_F,
+    pub muted: D2D1_COLOR_F,
+    /// The icon on a button that's lit up.
+    pub on_block: D2D1_COLOR_F,
+    /// The part of the progress line that hasn't played yet.
+    line: D2D1_COLOR_F,
+    /// Shown in place of a missing cover.
+    no_cover: D2D1_COLOR_F,
+}
+
+/// Too faint to see. But where there's nothing at all, Windows gives the clicks to
+/// whatever is behind us, and then you could only click the letters themselves.
+const ALMOST_NOTHING: D2D1_COLOR_F = D2D1_COLOR_F {
+    a: 1.0 / 255.0,
+    ..color(0x000000)
+};
+
+pub const PANEL_COLORS: Colors = Colors {
+    behind: BACKGROUND,
+    text: TEXT,
+    muted: MUTED,
+    on_block: BACKGROUND,
+    line: DIVIDER,
+    no_cover: RAISED,
+};
+
+/// For the bar, on a dark taskbar and on a light one. The see-through colours let
+/// some of the taskbar's own colour in.
+pub const ON_DARK: Colors = Colors {
+    behind: ALMOST_NOTHING,
+    text: TEXT,
+    muted: MUTED,
+    on_block: BACKGROUND,
+    line: fade(TEXT, 0.25),
+    no_cover: fade(TEXT, 0.1),
+};
+pub const ON_LIGHT: Colors = Colors {
+    behind: ALMOST_NOTHING,
+    text: BACKGROUND,
+    muted: color(0x5a5a5e),
+    on_block: TEXT,
+    line: fade(BACKGROUND, 0.25),
+    no_cover: fade(BACKGROUND, 0.1),
+};
+
 /// How round the corners of covers are, for small ones and big ones. These are
 /// Spotify's sizes. Everything else in the app has sharp corners.
 pub const SMALL_COVER_RADIUS: f32 = 4.0;
@@ -106,7 +157,7 @@ pub fn mix(first: D2D1_COLOR_F, second: D2D1_COLOR_F, amount: f32) -> D2D1_COLOR
 }
 
 /// The same colour, but faded. A `solid` of 0 is invisible, and 1 is unchanged.
-pub fn fade(color: D2D1_COLOR_F, solid: f32) -> D2D1_COLOR_F {
+pub const fn fade(color: D2D1_COLOR_F, solid: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { a: solid, ..color }
 }
 
@@ -179,23 +230,24 @@ pub struct Canvas {
     pub width: f32,
     pub height: f32,
     pub scale: f32,
+    pub colors: Colors,
 }
 
 impl Canvas {
-    pub fn new(window: HWND) -> Result<Canvas> {
+    pub fn new(window: HWND, colors: Colors) -> Result<Canvas> {
         unsafe {
             let mut whole = RECT::default();
             GetClientRect(window, &mut whole)?;
-            Canvas::with_size(window, whole, GetDpiForWindow(window) as f32)
+            Canvas::with_size(window, whole, GetDpiForWindow(window) as f32, colors)
         }
     }
 
     /// Makes another canvas of the same size for the same window.
     pub fn another(&self) -> Result<Canvas> {
-        Canvas::with_size(self.window, self.whole, self.scale * 96.0)
+        Canvas::with_size(self.window, self.whole, self.scale * 96.0, self.colors)
     }
 
-    fn with_size(window: HWND, whole: RECT, dpi: f32) -> Result<Canvas> {
+    fn with_size(window: HWND, whole: RECT, dpi: f32, colors: Colors) -> Result<Canvas> {
         unsafe {
             // SOFTWARE means the processor does the drawing. For windows this
             // small that's quick, and it leaves the graphics card to games.
@@ -244,6 +296,7 @@ impl Canvas {
                 width: whole.right as f32 / scale,
                 height: whole.bottom as f32 / scale,
                 scale,
+                colors,
             })
         }
     }
@@ -259,7 +312,7 @@ impl Canvas {
             self.target.BindDC(self.memory, &self.whole)?;
             self.target.BeginDraw();
             let drawn = self.inside(part, || {
-                self.target.Clear(Some(&BACKGROUND));
+                self.target.Clear(Some(&self.colors.behind));
                 contents()
             });
             // Always finish the picture, even if part of it failed.
@@ -357,8 +410,13 @@ impl Canvas {
     /// Draws the thin line that shows how much of the song has played.
     pub fn draw_progress(&self, left: f32, right: f32, top: f32, share: f32) -> Result<()> {
         let width = right - left;
-        self.fill(area(left, top, width, 1.0), DIVIDER)?;
-        self.fill(area(left, top, width * share, 1.0), TEXT)
+        let played = width * share;
+        // Side by side, because the line can be see-through.
+        self.fill(
+            area(left + played, top, width - played, 1.0),
+            self.colors.line,
+        )?;
+        self.fill(area(left, top, played, 1.0), self.colors.text)
     }
 
     /// Reads an album cover, `size` wide, and rounds its corners by `radius`.
@@ -392,7 +450,9 @@ impl Canvas {
                 radiusY: radius,
             };
             unsafe {
-                let brush = self.target.CreateSolidColorBrush(&RAISED, None)?;
+                let brush = self
+                    .target
+                    .CreateSolidColorBrush(&self.colors.no_cover, None)?;
                 self.target.FillRoundedRectangle(&shape, &brush);
             }
             return Ok(());

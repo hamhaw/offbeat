@@ -2,26 +2,25 @@
 
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
-use windows::core::Result;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::core::{Result, w};
 
 use crate::buttons::{BLOCK_SIZE, Button, draw_button};
-use crate::canvas::{Canvas, MUTED, PreparedLine, SMALL_COVER_RADIUS, TEXT, area, fade};
+use crate::canvas::{
+    Canvas, Colors, ON_DARK, ON_LIGHT, PreparedLine, SMALL_COVER_RADIUS, area, fade,
+};
 use crate::media::{NowPlaying, Played};
 
 const PADDING: f32 = 12.0;
 
-// The small brackets in the bar's corners.
-const CORNER_LENGTH: f32 = 7.0;
-const CORNER_GAP: f32 = 2.0;
-
-/// How big the bar is when it starts opening: just enough for the four brackets.
+/// How big the bar is when it starts opening.
 const SMALLEST_WIDTH: f32 = 14.0;
 const SMALLEST_HEIGHT: f32 = 16.0;
 
-/// The gap between the progress line and the corner brackets.
-const PROGRESS_GAP: f32 = 4.0;
+/// How far the progress line is from the bottom.
+const PROGRESS_GAP: f32 = 2.0;
 
-// The album cover fits just inside the brackets.
+// The album cover, and how far it is from the edges.
 const COVER_GAP: f32 = 6.0;
 const COVER_SIZE: f32 = 28.0;
 
@@ -118,12 +117,18 @@ pub struct Painter {
 impl Painter {
     pub fn new(window: HWND) -> Result<Painter> {
         Ok(Painter {
-            canvas: Canvas::new(window)?,
+            canvas: Canvas::new(window, taskbar_colors())?,
             current: None,
             old: None,
             opened: 1.0,
             opening: None,
         })
+    }
+
+    /// Checks whether the taskbar has gone from dark to light, or back.
+    pub fn update_colors(&mut self) {
+        self.canvas.colors = taskbar_colors();
+        self.opening = None; // it still has the old ones
     }
 
     /// Gets a new song's text and cover ready. This is the slow part, so it's
@@ -185,24 +190,18 @@ impl Painter {
 
     /// Draws the whole bar. `song` is `None` when Spotify isn't open.
     pub fn draw(&mut self, song: Option<&NowPlaying>, motion: &Motion) -> Result<()> {
-        self.canvas.draw(|| {
-            // While the bar opens, the brackets move, so `show` draws them.
-            if self.opened == 1.0 {
-                self.canvas
-                    .draw_corners((0.0, 0.0), CORNER_GAP, CORNER_LENGTH)?;
-            }
-            match song {
-                Some(song) => self.draw_song(song, motion),
-                None => self
-                    .canvas
-                    .draw_text("Nothing playing", 12.0, PADDING, 12.0, MUTED),
-            }
+        let muted = self.canvas.colors.muted;
+        self.canvas.draw(|| match song {
+            Some(song) => self.draw_song(song, motion),
+            None => self
+                .canvas
+                .draw_text("Nothing playing", 12.0, PADDING, 12.0, muted),
         })?;
         self.show()
     }
 
-    /// Shows the bar, as open as it is now. The brackets start together in the
-    /// middle and spread apart, with the rest appearing between them.
+    /// Shows the bar, as open as it is now. It starts in the middle and spreads out
+    /// to both ends, while it fades in.
     pub fn show(&mut self) -> Result<()> {
         let nothing_cut = POINT::default();
         if self.opened == 0.0 || self.opened == 1.0 {
@@ -220,29 +219,19 @@ impl Painter {
         };
         let x = left_to_go(frame.width, SMALLEST_WIDTH);
         let y = left_to_go(frame.height, SMALLEST_HEIGHT);
-        // Everything outside of this stays see-through, as nothing was ever drawn
-        // there.
+        // Nothing gets drawn outside of this.
         let space = area(x, y, frame.width - 2.0 * x, frame.height - 2.0 * y);
-        frame.draw_part(space, || {
-            frame.draw_canvas(&self.canvas, self.opened)?;
-            let brackets = area(
-                x + CORNER_GAP,
-                y + CORNER_GAP,
-                frame.width - 2.0 * (x + CORNER_GAP),
-                frame.height - 2.0 * (y + CORNER_GAP),
-            );
-            frame.draw_brackets(brackets, CORNER_LENGTH, TEXT)
-        })?;
+        frame.draw_part(space, || frame.draw_canvas(&self.canvas, self.opened))?;
         frame.show(None, 1.0, nothing_cut)?;
         self.opening = Some(frame);
         Ok(())
     }
     fn draw_song(&self, song: &NowPlaying, motion: &Motion) -> Result<()> {
         if let Some(played) = &motion.progress {
-            // Between the two bottom brackets, and level with them.
-            let left = CORNER_GAP + CORNER_LENGTH + PROGRESS_GAP;
+            // From the cover's left to the last button's right.
+            let left = COVER_GAP;
             let right = self.canvas.width - left;
-            let top = self.canvas.height - CORNER_GAP - 1.0;
+            let top = self.canvas.height - PROGRESS_GAP - 1.0;
             self.canvas.draw_progress(left, right, top, played.share)?;
         }
 
@@ -290,8 +279,33 @@ impl Painter {
         let room = self.buttons_left() - start;
         canvas.inside(area(start, 0.0, room, canvas.height), || {
             let left = TEXT_LEFT + offset;
-            canvas.draw_prepared(&song.title, left, 4.0, fade(TEXT, solid), scroll)?;
-            canvas.draw_prepared(&song.artist, left, 21.0, fade(MUTED, solid), scroll)
+            let (text, muted) = (canvas.colors.text, canvas.colors.muted);
+            canvas.draw_prepared(&song.title, left, 4.0, fade(text, solid), scroll)?;
+            canvas.draw_prepared(&song.artist, left, 21.0, fade(muted, solid), scroll)
         })
+    }
+}
+
+/// The colours that are easy to read on your taskbar. Windows keeps track of
+/// whether it's dark or light.
+fn taskbar_colors() -> Colors {
+    let place = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let mut is_light = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    let found = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            place,
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut is_light).cast()),
+            Some(&mut size),
+        )
+    };
+    if found.is_ok() && is_light != 0 {
+        ON_LIGHT
+    } else {
+        ON_DARK
     }
 }

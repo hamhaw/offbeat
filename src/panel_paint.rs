@@ -15,7 +15,7 @@ use crate::buttons::{
 };
 use crate::canvas::{
     BACKGROUND, BIG_COVER_RADIUS, Canvas, DIGIT_HEIGHT, DIVIDER, LINE_HEIGHT, MUTED, OUTLINE,
-    PreparedLine, Shape, TEXT, area, fade, mix,
+    PANEL_COLORS, PreparedLine, Shape, TEXT, area, fade, mix,
 };
 use crate::media::{NowPlaying, Played};
 use crate::paint::Motion;
@@ -208,7 +208,7 @@ pub struct PanelPainter {
 
 impl PanelPainter {
     pub fn new(window: HWND) -> Result<PanelPainter> {
-        let canvas = Canvas::new(window)?;
+        let canvas = Canvas::new(window, PANEL_COLORS)?;
         Ok(PanelPainter {
             logo: canvas.prepare_cover(LOGO, LOGO_SIZE, 0.0)?,
             logo_in: first_logo_in(),

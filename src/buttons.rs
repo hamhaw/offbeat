@@ -2,7 +2,7 @@
 
 use windows::core::Result;
 
-use crate::canvas::{BACKGROUND, Canvas, Shape, TEXT, area, fade, mix};
+use crate::canvas::{Canvas, Shape, area, fade, mix};
 use crate::media::{Action, NowPlaying, Repeat};
 
 /// The solid block behind a button that's on, or under the mouse.
@@ -173,10 +173,13 @@ pub fn draw_button(
     top: f32,
     glow: f32,
 ) -> Result<()> {
+    let colors = &canvas.colors;
     if glow > 0.0 {
-        canvas.fill(area(left, top, BLOCK_SIZE, BLOCK_SIZE), fade(TEXT, glow))?;
+        let block = area(left, top, BLOCK_SIZE, BLOCK_SIZE);
+        canvas.fill(block, fade(colors.text, glow))?;
     }
     // The icon goes in the middle of the block.
     let edge = (BLOCK_SIZE - ICON_SIZE) / 2.0;
-    canvas.draw_icon(icon, left + edge, top + edge, mix(TEXT, BACKGROUND, glow))
+    let color = mix(colors.text, colors.on_block, glow);
+    canvas.draw_icon(icon, left + edge, top + edge, color)
 }
