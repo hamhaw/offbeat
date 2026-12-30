@@ -1,10 +1,14 @@
 // Finds and opens the official Spotify app.
 
+use std::path::Path;
+use std::process::Command;
+
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows::core::{Error, Result};
+use windows::Win32::System::Registry::{HKEY_CLASSES_ROOT, RRF_RT_REG_SZ, RegGetValueW};
+use windows::core::{Error, Result, w};
 
 use crate::account::open_link;
 
@@ -45,6 +49,35 @@ pub fn open_at(uri: &str) -> Result<()> {
     } else {
         "spotify:"
     };
+    // Windows counts Spotify as part of whichever app started it, and Task Manager
+    // then adds its memory to ours. So if it's closed, let Explorer start it.
+    // Explorer gives some characters a meaning of its own, so only for simple links.
+    let is_simple = |letter: char| letter.is_ascii_alphanumeric() || letter == ':';
+    if link.chars().all(is_simple) && !is_running()? && is_installed() {
+        let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let explorer = Path::new(&windows).join("explorer.exe");
+        if Command::new(explorer).arg(link).spawn().is_ok() {
+            return Ok(());
+        }
+    }
     open_link(link)
         .map_err(|error| Error::new(error.code(), "I couldn't open Spotify. Is it installed?"))
+}
+
+/// Whether Windows knows an app for links that start with "spotify:". Explorer
+/// doesn't tell us when it can't open something.
+fn is_installed() -> bool {
+    let (links, mark) = (w!("spotify"), w!("URL Protocol"));
+    let found = unsafe {
+        RegGetValueW(
+            HKEY_CLASSES_ROOT,
+            links,
+            mark,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            None,
+        )
+    };
+    found.is_ok()
 }
