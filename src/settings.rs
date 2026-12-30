@@ -12,8 +12,13 @@ const FOLDER: PCWSTR = w!("Software\\Offbeat");
 const REMEMBER_PLAYLISTS: PCWSTR = w!("RememberPlaylists");
 const PLAYLISTS_OPEN: PCWSTR = w!("PlaylistsOpen");
 const CHECK_FOR_UPDATES: PCWSTR = w!("CheckForUpdates");
+const CLASSIC: PCWSTR = w!("Classic");
 /// The installer writes this one.
 const INSTALL_FOLDER: PCWSTR = w!("InstallFolder");
+
+/// Windows keeps its own colour settings here.
+const WINDOWS_COLORS: PCWSTR =
+    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
 
 /// Whether the panel should reopen with the playlists how you left them. This is
 /// the one you can change, in the settings or the tray icon's menu.
@@ -43,6 +48,26 @@ pub fn set_check_for_updates(yes: bool) -> Result<()> {
     write(CHECK_FOR_UPDATES, yes)
 }
 
+/// Whether you've picked the Classic theme, which is solid. Otherwise it's Acrylic,
+/// which is see-through.
+pub fn is_classic() -> bool {
+    read(CLASSIC, false)
+}
+
+pub fn set_classic(yes: bool) -> Result<()> {
+    write(CLASSIC, yes)
+}
+
+/// Whether Windows' own "Transparency effects" setting is on.
+pub fn allows_transparency() -> bool {
+    read_from(WINDOWS_COLORS, w!("EnableTransparency"), true)
+}
+
+/// Whether the taskbar is light instead of dark.
+pub fn has_light_taskbar() -> bool {
+    read_from(WINDOWS_COLORS, w!("SystemUsesLightTheme"), false)
+}
+
 /// Where the installer put Offbeat, or empty text if you never used it.
 pub fn install_folder() -> String {
     let mut text = [0u16; 1024];
@@ -68,12 +93,16 @@ pub fn install_folder() -> String {
 
 /// Reads a choice, or gives back `usual` if you've never made it.
 fn read(name: PCWSTR, usual: bool) -> bool {
+    read_from(FOLDER, name, usual)
+}
+
+fn read_from(folder: PCWSTR, name: PCWSTR, usual: bool) -> bool {
     let mut number = 0u32;
     let mut size = size_of::<u32>() as u32;
     let found = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
-            FOLDER,
+            folder,
             name,
             RRF_RT_REG_DWORD,
             None,

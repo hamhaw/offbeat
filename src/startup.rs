@@ -60,6 +60,7 @@ fn is_switched_off() -> bool {
         found.is_ok() && switch[0] % 2 == 1
     }
 }
+
 /// Adds this program to the list, and undoes Task Manager's switch if it's off.
 pub fn turn_on() -> Result<()> {
     if is_switched_off() {

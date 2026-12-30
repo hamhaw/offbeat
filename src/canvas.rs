@@ -6,14 +6,16 @@
 
 use std::cell::OnceCell;
 use std::ffi::c_void;
+use std::ops::Range;
 
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_RECT_U, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+    D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
+    D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
@@ -37,78 +39,12 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, ULW_ALPHA, UpdateLa
 use windows::core::{Interface, Result, w};
 use windows_numerics::Vector2;
 
+use crate::colors::{Colors, TEXT, color, fade};
 use crate::cover;
+use crate::pixels::{Pixel, blend, fill, pixel, put_under};
 
 // The font file is stored inside the .exe, so it doesn't need installing.
 static FONT: &[u8] = include_bytes!("../assets/GeistMono-Medium.ttf");
-
-pub const BACKGROUND: D2D1_COLOR_F = color(0x121316);
-pub const TEXT: D2D1_COLOR_F = color(0xf2f1ee);
-pub const MUTED: D2D1_COLOR_F = color(0xa3a29f);
-/// For something you really shouldn't do, and behind the quit button.
-pub const DANGER: D2D1_COLOR_F = color(0xb3261e);
-/// Brighter, so that thin lines and words in it are easy to read. These two are the
-/// only colours in the app.
-pub const RED: D2D1_COLOR_F = color(0xe5484d);
-/// A little lighter than the background. Shown in place of a missing cover, and
-/// behind the playlist under the mouse.
-pub const RAISED: D2D1_COLOR_F = color(0x1d1e22);
-/// Lighter again, behind the playlist that's playing.
-pub const PLAYING: D2D1_COLOR_F = color(0x2c2d32);
-pub const OUTLINE: D2D1_COLOR_F = color(0x6d6c69);
-// The part of the progress line that hasn't played yet.
-pub const DIVIDER: D2D1_COLOR_F = color(0x44454b);
-
-/// The colours for one window. The panel brings its own background, but the bar
-/// has to go with whatever colour the taskbar is.
-#[derive(Clone, Copy, PartialEq)]
-pub struct Colors {
-    /// What every new picture starts with.
-    behind: D2D1_COLOR_F,
-    pub text: D2D1_COLOR_F,
-    pub muted: D2D1_COLOR_F,
-    /// The icon on a button that's lit up.
-    pub on_block: D2D1_COLOR_F,
-    /// The part of the progress line that hasn't played yet.
-    line: D2D1_COLOR_F,
-    /// Shown in place of a missing cover.
-    no_cover: D2D1_COLOR_F,
-}
-
-/// Too faint to see. But where there's nothing at all, Windows gives the clicks to
-/// whatever is behind us, and then you could only click the letters themselves.
-const ALMOST_NOTHING: D2D1_COLOR_F = D2D1_COLOR_F {
-    a: 1.0 / 255.0,
-    ..color(0x000000)
-};
-
-pub const PANEL_COLORS: Colors = Colors {
-    behind: BACKGROUND,
-    text: TEXT,
-    muted: MUTED,
-    on_block: BACKGROUND,
-    line: DIVIDER,
-    no_cover: RAISED,
-};
-
-/// For the bar, on a dark taskbar and on a light one. The see-through colours let
-/// some of the taskbar's own colour in.
-pub const ON_DARK: Colors = Colors {
-    behind: ALMOST_NOTHING,
-    text: TEXT,
-    muted: MUTED,
-    on_block: BACKGROUND,
-    line: fade(TEXT, 0.25),
-    no_cover: fade(TEXT, 0.1),
-};
-pub const ON_LIGHT: Colors = Colors {
-    behind: ALMOST_NOTHING,
-    text: BACKGROUND,
-    muted: color(0x5a5a5e),
-    on_block: TEXT,
-    line: fade(BACKGROUND, 0.25),
-    no_cover: fade(BACKGROUND, 0.1),
-};
 
 /// How round the corners of covers are, for small ones and big ones. These are
 /// Spotify's sizes. Everything else in the app has sharp corners.
@@ -119,6 +55,7 @@ pub const BIG_COVER_RADIUS: f32 = 8.0;
 const LETTER_SPACING: f32 = 0.08;
 /// The space between the end of scrolling text and its next copy.
 pub const SCROLL_GAP: f32 = 40.0;
+/// How thick the lines of icons are.
 const ICON_THICKNESS: f32 = 1.4;
 
 /// The size of longer text, and from one of its lines to the next.
@@ -130,36 +67,17 @@ pub const DIGIT_HEIGHT: f32 = 7.0;
 /// How far down each line the letters stand.
 const LETTERS_BOTTOM: f32 = 13.0;
 
+/// Hide what doesn't fit, and draw emoji in colour.
+const TEXT_OPTIONS: D2D1_DRAW_TEXT_OPTIONS = D2D1_DRAW_TEXT_OPTIONS(
+    D2D1_DRAW_TEXT_OPTIONS_CLIP.0 | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT.0,
+);
+
+/// How the glass usually looks through the panel's own colour.
+const GLASS_GREY: D2D1_COLOR_F = color(0x646668);
+
 /// A list of points (x, y) joined by straight lines. If it ends where it began,
 /// all of its corners come out sharp.
 pub type Shape = &'static [[f32; 2]];
-
-/// Turns a web colour like 0xf2f1ee into what Direct2D wants: red, green and
-/// blue as numbers from 0 to 1.
-const fn color(hex: u32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F {
-        r: ((hex >> 16) & 0xff) as f32 / 255.0,
-        g: ((hex >> 8) & 0xff) as f32 / 255.0,
-        b: (hex & 0xff) as f32 / 255.0,
-        a: 1.0,
-    }
-}
-
-/// Mixes two colours. An `amount` of 0 gives the first, and 1 gives the second.
-pub fn mix(first: D2D1_COLOR_F, second: D2D1_COLOR_F, amount: f32) -> D2D1_COLOR_F {
-    let blend = |a: f32, b: f32| a + (b - a) * amount;
-    D2D1_COLOR_F {
-        r: blend(first.r, second.r),
-        g: blend(first.g, second.g),
-        b: blend(first.b, second.b),
-        a: blend(first.a, second.a),
-    }
-}
-
-/// The same colour, but faded. A `solid` of 0 is invisible, and 1 is unchanged.
-pub const fn fade(color: D2D1_COLOR_F, solid: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { a: solid, ..color }
-}
 
 /// A rectangle, from its top left corner and its size.
 pub const fn area(left: f32, top: f32, width: f32, height: f32) -> D2D_RECT_F {
@@ -171,13 +89,20 @@ pub const fn area(left: f32, top: f32, width: f32, height: f32) -> D2D_RECT_F {
     }
 }
 
+/// Where a window's corner brackets go: how far from the edges, and how long.
+#[derive(Clone, Copy)]
+pub struct Corners {
+    pub gap: f32,
+    pub length: f32,
+}
+
 /// One line of the song's text, worked out once so that drawing it is quick.
 pub struct PreparedLine {
     /// Cut off with "..." if it's too long.
     short: IDWriteTextLayout1,
     /// All of it, for scrolling.
     full: IDWriteTextLayout1,
-    // How much space it has.
+    /// How much space it has.
     room: f32,
     /// How much of that it uses.
     pub width: f32,
@@ -210,6 +135,14 @@ impl Paragraph {
         }
         Ok(left)
     }
+}
+
+/// Text that's already drawn, for rows that move. Emoji and other alphabets take about
+/// ten times as long to draw as plain letters, which is too long to do every frame.
+pub struct TextPicture {
+    bitmap: ID2D1Bitmap,
+    // Where it goes, counted from the left of the window and the top of its row.
+    space: D2D_RECT_F,
 }
 
 /// The picture for one window, and the tools to draw it.
@@ -407,6 +340,7 @@ impl Canvas {
         }
         Ok(())
     }
+
     /// Draws the thin line that shows how much of the song has played.
     pub fn draw_progress(&self, left: f32, right: f32, top: f32, share: f32) -> Result<()> {
         let width = right - left;
@@ -417,6 +351,45 @@ impl Canvas {
             self.colors.line,
         )?;
         self.fill(area(left, top, played, 1.0), self.colors.text)
+    }
+
+    /// Draws an icon's shapes, with the top left of its grid at `x`, `y`.
+    pub fn draw_icon(
+        &self,
+        icon: &[&[[f32; 2]]],
+        x: f32,
+        y: f32,
+        color: D2D1_COLOR_F,
+    ) -> Result<()> {
+        let place = |point: &[f32; 2]| Vector2 {
+            x: x + point[0],
+            y: y + point[1],
+        };
+        unsafe {
+            let brush = self.target.CreateSolidColorBrush(&color, None)?;
+            for shape in icon {
+                // `[first, .., last]` looks at both ends of the list at once.
+                let [first, .., last] = shape else {
+                    continue; // one point isn't enough for a line
+                };
+                let end = if first == last {
+                    D2D1_FIGURE_END_CLOSED
+                } else {
+                    D2D1_FIGURE_END_OPEN
+                };
+                let outline = self.factory.CreatePathGeometry()?;
+                let pen = outline.Open()?;
+                pen.BeginFigure(place(first), D2D1_FIGURE_BEGIN_HOLLOW);
+                for point in &shape[1..] {
+                    pen.AddLine(place(point));
+                }
+                pen.EndFigure(end);
+                pen.Close()?;
+                self.target
+                    .DrawGeometry(&outline, &brush, ICON_THICKNESS, None);
+            }
+        }
+        Ok(())
     }
 
     /// Reads an album cover, `size` wide, and rounds its corners by `radius`.
@@ -471,19 +444,13 @@ impl Canvas {
 
     /// Makes something we can draw from the colours of its pixels.
     pub fn bitmap(&self, pixels: &[u8], size: u32) -> Result<ID2D1Bitmap> {
-        let about = D2D1_BITMAP_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-        };
         let shape = D2D_SIZE_U {
             width: size,
             height: size,
         };
         let start = Some(pixels.as_ptr().cast());
+        let about = self.about_pixels();
+        // Each pixel takes 4 bytes.
         unsafe { self.target.CreateBitmap(shape, start, size * 4, &about) }
     }
 
@@ -494,7 +461,6 @@ impl Canvas {
             width: other.whole.right as u32,
             height: other.whole.bottom as u32,
         };
-        // Each pixel takes 4 bytes.
         let row = size.width * 4;
         let picture = unsafe {
             // Make sure that Windows has finished drawing it.
@@ -517,69 +483,6 @@ impl Canvas {
             dpiX: 96.0 * self.scale,
             dpiY: 96.0 * self.scale,
         }
-    }
-
-    /// Keeps a copy of the left of the picture, `width` wide, to draw again later.
-    pub fn copy_left(&self, width: f32) -> Result<ID2D1Bitmap> {
-        let right = (width * self.scale).round() as u32;
-        let bottom = self.whole.bottom as u32;
-
-        let size = D2D_SIZE_U {
-            width: right,
-            height: bottom,
-        };
-        let from = D2D_RECT_U {
-            left: 0,
-            top: 0,
-            right,
-            bottom,
-        };
-        unsafe {
-            let copy = self
-                .target
-                .CreateBitmap(size, None, 0, &self.about_pixels())?;
-            copy.CopyFromRenderTarget(None, &self.target, Some(&from))?;
-            Ok(copy)
-        }
-    }
-
-    /// Draws an icon's shapes, with the top left of its grid at `x`, `y`.
-    pub fn draw_icon(
-        &self,
-        icon: &[&[[f32; 2]]],
-        x: f32,
-        y: f32,
-        color: D2D1_COLOR_F,
-    ) -> Result<()> {
-        let place = |point: &[f32; 2]| Vector2 {
-            x: x + point[0],
-            y: y + point[1],
-        };
-        unsafe {
-            let brush = self.target.CreateSolidColorBrush(&color, None)?;
-            for shape in icon {
-                // `[first, .., last]` looks at both ends of the list at once.
-                let [first, .., last] = shape else {
-                    continue; // one point isn't enough for a line
-                };
-                let end = if first == last {
-                    D2D1_FIGURE_END_CLOSED
-                } else {
-                    D2D1_FIGURE_END_OPEN
-                };
-                let outline = self.factory.CreatePathGeometry()?;
-                let pen = outline.Open()?;
-                pen.BeginFigure(place(first), D2D1_FIGURE_BEGIN_HOLLOW);
-                for point in &shape[1..] {
-                    pen.AddLine(place(point));
-                }
-                pen.EndFigure(end);
-                pen.Close()?;
-                self.target
-                    .DrawGeometry(&outline, &brush, ICON_THICKNESS, None);
-            }
-        }
-        Ok(())
     }
 
     /// Gets a line of text ready, which has to fit in `room` or else scroll.
@@ -626,14 +529,8 @@ impl Canvas {
             text.to_string()
         };
         let format = self.text_format(PARAGRAPH_SIZE)?;
-        unsafe {
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
-            format.SetLineSpacing(
-                DWRITE_LINE_SPACING_METHOD_UNIFORM,
-                LINE_HEIGHT,
-                LETTERS_BOTTOM,
-            )?;
-        }
+        unsafe { format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)? };
+        keep_lines_even(&format)?;
         // Things you copy look more familiar without the extra space.
         let spacing = if capitals {
             PARAGRAPH_SIZE * LETTER_SPACING
@@ -641,12 +538,9 @@ impl Canvas {
             0.0
         };
         let layout = self.place_letters(&text, &format, PARAGRAPH_SIZE, room, spacing)?;
-        let mut measured = DWRITE_TEXT_METRICS::default();
-        unsafe {
-            layout.GetMetrics(&mut measured)?;
-            // Make room for every line, because anything outside gets hidden.
-            layout.SetMaxHeight(measured.height)?;
-        }
+        let measured = measure(&layout)?;
+        // Make room for every line, because anything outside gets hidden.
+        unsafe { layout.SetMaxHeight(measured.height)? };
         Ok(Paragraph {
             layout,
             // The space after the last letter doesn't count.
@@ -660,22 +554,12 @@ impl Canvas {
     pub fn prepare_row(&self, text: &str, room: f32) -> Result<Paragraph> {
         let format = self.text_format(PARAGRAPH_SIZE)?;
         self.cut_off(&format)?;
-        // The same height for every row, even with emoji in it.
-        unsafe {
-            format.SetLineSpacing(
-                DWRITE_LINE_SPACING_METHOD_UNIFORM,
-                LINE_HEIGHT,
-                LETTERS_BOTTOM,
-            )?;
-        }
+        keep_lines_even(&format)?;
         let spacing = PARAGRAPH_SIZE * LETTER_SPACING;
         let text = text.to_uppercase();
         let layout = self.place_letters(&text, &format, PARAGRAPH_SIZE, room, spacing)?;
-        let mut measured = DWRITE_TEXT_METRICS::default();
-        unsafe {
-            layout.GetMetrics(&mut measured)?;
-            layout.SetMaxHeight(LINE_HEIGHT)?;
-        }
+        let measured = measure(&layout)?;
+        unsafe { layout.SetMaxHeight(LINE_HEIGHT)? };
         Ok(Paragraph {
             layout,
             // Counts a space at the end too, so the typing marker moves past it.
@@ -684,6 +568,54 @@ impl Canvas {
         })
     }
 
+    /// Draws a row's text once, to keep. `left` is where it goes in the window, and
+    /// `down` is how far below the top of its row.
+    pub fn picture_of(&self, text: &Paragraph, left: f32, down: f32) -> Result<TextPicture> {
+        // Start and end on whole pixels, so that it stays sharp.
+        let start = (left * self.scale).floor();
+        let width = ((left + text.width) * self.scale).ceil() - start;
+        let height = ((down + text.height) * self.scale).ceil();
+        let size = D2D_SIZE_U {
+            width: width.max(1.0) as u32,
+            height: height as u32,
+        };
+        let size_here = D2D_SIZE_F {
+            width: size.width as f32 / self.scale,
+            height: size.height as f32 / self.scale,
+        };
+        unsafe {
+            let paper = self.target.CreateCompatibleRenderTarget(
+                Some(&size_here),
+                Some(&size),
+                None,
+                D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+            )?;
+            paper.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let brush = paper.CreateSolidColorBrush(&TEXT, None)?;
+            let place = Vector2 {
+                x: left - start / self.scale,
+                y: down,
+            };
+            paper.BeginDraw();
+            paper.Clear(None);
+            paper.DrawTextLayout(place, &text.layout, &brush, TEXT_OPTIONS);
+            paper.EndDraw(None, None)?;
+            Ok(TextPicture {
+                bitmap: paper.GetBitmap()?,
+                space: area(start / self.scale, 0.0, size_here.width, size_here.height),
+            })
+        }
+    }
+
+    /// Draws that again, in the row that starts at `top`.
+    pub fn draw_text_picture(&self, picture: &TextPicture, top: f32, solid: f32) {
+        let mut space = picture.space;
+        space.top += top;
+        space.bottom += top;
+        self.draw_bitmap(&picture.bitmap, space, solid);
+    }
+
+    /// Draws longer text, or a row's.
     pub fn draw_paragraph(
         &self,
         text: &Paragraph,
@@ -762,12 +694,8 @@ impl Canvas {
         unsafe {
             let brush = self.target.CreateSolidColorBrush(&color, None)?;
             let position = Vector2 { x, y };
-            self.target.DrawTextLayout(
-                position,
-                layout,
-                &brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-            );
+            self.target
+                .DrawTextLayout(position, layout, &brush, TEXT_OPTIONS);
         }
         Ok(())
     }
@@ -809,6 +737,7 @@ impl Canvas {
         }
     }
 
+    /// Sets out text in a font, with this much extra space after each letter.
     fn place_letters(
         &self,
         text: &str,
@@ -832,6 +761,128 @@ impl Canvas {
             Ok(layout)
         }
     }
+
+    /// The picture's pixels, row by row from the top left. Each one is blue, green,
+    /// red and how solid it is.
+    fn pixels(&self) -> &[Pixel] {
+        unsafe {
+            // Make sure that Windows has finished drawing it.
+            let _ = GdiFlush();
+            std::slice::from_raw_parts(self.pixels.cast(), self.columns() * self.rows())
+        }
+    }
+
+    fn pixels_mut(&mut self) -> &mut [Pixel] {
+        let count = self.columns() * self.rows();
+        unsafe {
+            let _ = GdiFlush();
+            std::slice::from_raw_parts_mut(self.pixels.cast_mut().cast(), count)
+        }
+    }
+
+    fn columns(&self) -> usize {
+        self.whole.right as usize
+    }
+
+    fn rows(&self) -> usize {
+        self.whole.bottom as usize
+    }
+
+    /// Turns a size at 100% scaling into real pixels.
+    fn real(&self, size: f32) -> usize {
+        (size * self.scale).round() as usize
+    }
+
+    /// Keeps a copy of the left of the picture, `width` wide, for `slide_left`.
+    pub fn copy_left(&self, width: f32) -> Vec<Pixel> {
+        let width = self.real(width);
+        let rows = self.pixels().chunks_exact(self.columns());
+        rows.flat_map(|row| &row[..width]).copied().collect()
+    }
+
+    /// Draws one step of the left side sliding: the copy from earlier, faded, with the
+    /// two brackets that move along. `cut` is how many pixels aren't in sight.
+    pub fn slide_left(&mut self, copy: &[Pixel], cut: i32, solid: f32, corners: Corners) {
+        let (columns, rows) = (self.columns(), self.rows());
+        let (width, cut) = (copy.len() / rows, cut as usize);
+        let (gap, length, thin) = self.real_corners(corners);
+        let behind = pixel(self.colors.behind);
+        let pixels = self.pixels_mut();
+        for (to, from) in pixels
+            .chunks_exact_mut(columns)
+            .zip(copy.chunks_exact(width))
+        {
+            blend(&mut to[cut..width], &from[cut..], behind, solid);
+        }
+        let left = cut + gap;
+        let mut fill = |x: Range<usize>, y: Range<usize>| fill(pixels, columns, x, y);
+        for y in [gap, rows - gap - thin] {
+            fill(left..left + length, y..y + thin);
+        }
+        for y in [gap, rows - gap - length] {
+            fill(left..left + thin, y..y + length);
+        }
+    }
+
+    /// Draws one step of growing upwards: the `finished` picture without its top, and
+    /// with the top brackets on the edge where it starts now. `solid` fades what's on
+    /// it. `held_back` is how many rows at the top may have no glass behind them.
+    pub fn grow(
+        &mut self,
+        finished: &Canvas,
+        cut: POINT,
+        solid: f32,
+        held_back: f32,
+        corners: Corners,
+    ) {
+        let (columns, rows) = (self.columns(), self.rows());
+        let (left, top) = (cut.x as usize, cut.y as usize);
+        let (gap, length, thin) = self.real_corners(corners);
+        let behind = pixel(self.colors.behind);
+        // These get a grey that looks like the glass. It fades away as they do.
+        let grey = pixel(fade(GLASS_GREY, (held_back / 3.0).min(1.0) * 0.8));
+        let grey_end = if held_back > 0.0 {
+            top + self.real(held_back + 2.0)
+        } else {
+            top
+        };
+        let from = finished.pixels();
+        let to = self.pixels_mut();
+        for y in top..rows {
+            let row = y * columns + left..(y + 1) * columns;
+            if y < gap + length {
+                // Only the finished picture's own brackets are up here.
+                to[row.clone()].fill(behind);
+            } else {
+                blend(&mut to[row.clone()], &from[row.clone()], behind, solid);
+            }
+            if y < grey_end {
+                for pixel in &mut to[row] {
+                    put_under(pixel, grey);
+                }
+            }
+        }
+        let right = columns - gap;
+        let bottom = rows - gap;
+        // Near the start, there isn't room for all of it yet.
+        let mut fill = |x: Range<usize>, y: Range<usize>| {
+            fill(to, columns, x, y.start.max(top)..y.end.min(rows));
+        };
+        for y in [top + gap, bottom - thin] {
+            fill(left + gap..left + gap + length, y..y + thin);
+            fill(right - length..right, y..y + thin);
+        }
+        for x in [left + gap, right - thin] {
+            fill(x..x + thin, top + gap..top + gap + length);
+            fill(x..x + thin, bottom - length..bottom);
+        }
+    }
+
+    /// The brackets' gap, length and thickness in real pixels.
+    fn real_corners(&self, corners: Corners) -> (usize, usize, usize) {
+        let thin = self.real(1.0).max(1);
+        (self.real(corners.gap), self.real(corners.length), thin)
+    }
 }
 
 /// Runs by itself when a Canvas is no longer needed, to give the picture's
@@ -845,10 +896,21 @@ impl Drop for Canvas {
     }
 }
 
-fn width_of(layout: &IDWriteTextLayout1) -> Result<f32> {
+/// Makes every line the same height, even with emoji in it.
+fn keep_lines_even(format: &IDWriteTextFormat) -> Result<()> {
+    let method = DWRITE_LINE_SPACING_METHOD_UNIFORM;
+    unsafe { format.SetLineSpacing(method, LINE_HEIGHT, LETTERS_BOTTOM) }
+}
+
+fn measure(layout: &IDWriteTextLayout1) -> Result<DWRITE_TEXT_METRICS> {
     let mut measured = DWRITE_TEXT_METRICS::default();
     unsafe { layout.GetMetrics(&mut measured)? };
-    Ok(measured.widthIncludingTrailingWhitespace)
+    Ok(measured)
+}
+
+/// How wide the text is, with the space after its last letter.
+fn width_of(layout: &IDWriteTextLayout1) -> Result<f32> {
+    Ok(measure(layout)?.widthIncludingTrailingWhitespace)
 }
 
 /// What we need for writing text: DirectWrite itself, and our font.

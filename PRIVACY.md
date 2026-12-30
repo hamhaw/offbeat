@@ -1,6 +1,6 @@
 # Offbeat's privacy policy
 
-*29 December 2026*
+*30 December 2026*
 
 **In short:** Offbeat has no server. Your information stays on your PC. Offbeat only talks to Spotify, and to GitHub to look for updates and download them. I can't see any of it.
 
@@ -30,7 +30,7 @@ You type your password on Spotify's own page. Offbeat never sees it, and doesn't
 |---|---|---|
 | Your sign-in: a key from Spotify, and the Client ID of your Spotify app | Windows Credential Manager | You disconnect |
 | Your folders: their names, and Spotify's IDs for your playlists and their order | `%APPDATA%\Offbeat` | You delete them |
-| Your settings: whether the playlists were open, whether Offbeat starts with Windows and checks for updates, and where you installed it | The Windows registry | You change or remove them |
+| Your settings: whether the playlists were open, which theme you use, whether Offbeat starts with Windows and checks for updates, and where you installed it | The Windows registry | You change or remove them |
 
 Playlist names, covers and what you've played are only kept in memory, and are gone when you quit Offbeat.
 

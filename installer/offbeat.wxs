@@ -3,7 +3,8 @@
   Describes the installer. WiX reads this and makes offbeat.msi from it.
   To build it, run installer\build.ps1.
 
-  $(var.Version), $(var.Program) and $(var.Terms) are filled in by that script.
+  $(var.Version), $(var.Program), $(var.Terms) and $(var.Privacy) are filled in
+  by that script.
 -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
      xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">

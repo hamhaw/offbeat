@@ -78,6 +78,7 @@ pub enum Press {
     CloseSettings,
     StartWithWindows,
     RememberPlaylists,
+    SwitchTheme,
     CheckByItself,
     CheckNow,
     Update,
@@ -91,11 +92,14 @@ pub enum Press {
     Quit,
 }
 
+/// The space between the ticks in the settings.
+const TICK_SPACE: f32 = 6.0;
+
 /// One piece of a page. They go underneath each other, in order.
 pub enum Part {
     /// The top line, with something on each side.
     Heading(&'static str, &'static str),
-    /// How many of the three steps you've reached.
+    /// How many of the steps you've reached.
     Progress(usize),
     Title(String),
     Text(String),
@@ -391,16 +395,20 @@ impl Setup {
                 } else {
                     startup::turn_on()
                 };
-                self.message = changed.err().map_or(String::new(), |error| error.message());
+                self.message = trouble(changed);
             }
             Press::RememberPlaylists => {
                 let changed = settings::set_remember_playlists(!settings::remembers_playlists());
-                self.message = changed.err().map_or(String::new(), |error| error.message());
+                self.message = trouble(changed);
+            }
+            Press::SwitchTheme => {
+                let changed = app::switch_theme();
+                self.message = trouble(changed);
             }
             Press::CheckByItself => {
                 let starts = !settings::checks_for_updates();
                 let changed = settings::set_check_for_updates(starts);
-                self.message = changed.err().map_or(String::new(), |error| error.message());
+                self.message = trouble(changed);
                 if starts {
                     update::check();
                 }
@@ -488,13 +496,12 @@ impl Setup {
                 }
                 parts.extend([
                     Part::Tick("Start with Windows", starts, Press::StartWithWindows),
-                    Part::Space(8.0),
-                    Part::Tick(
-                        "Remember open playlists",
-                        remembers,
-                        Press::RememberPlaylists,
-                    ),
-                    Part::Space(8.0),
+                    Part::Space(TICK_SPACE),
+                    // On one line, so that Quit still fits when there's an update.
+                    Part::Tick("Remember playlists", remembers, Press::RememberPlaylists),
+                    Part::Space(TICK_SPACE),
+                    Part::Tick("Classic theme", settings::is_classic(), Press::SwitchTheme),
+                    Part::Space(TICK_SPACE),
                     Part::Tick(
                         "Check for updates",
                         settings::checks_for_updates(),
@@ -818,6 +825,11 @@ fn read_id(copied: &str) -> Result<String> {
         E_FAIL,
         "That isn't a Client ID. It has 32 letters and numbers.",
     ))
+}
+
+/// What went wrong, in words, or nothing if it worked.
+fn trouble(changed: Result<()>) -> String {
+    changed.err().map_or(String::new(), |error| error.message())
 }
 
 #[cfg(test)]

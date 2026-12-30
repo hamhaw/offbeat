@@ -23,25 +23,7 @@ pub fn shrink(file: &[u8], size: u32, radius: f32) -> Result<Vec<u8>> {
     Ok(pixels)
 }
 
-/// Makes the corners of a picture see-through. Doing this once, when it's loaded,
-/// means that drawing it takes no longer than a square one.
-fn round_corners(pixels: &mut [u8], size: usize, radius: f32) {
-    // How far a pixel is past the point where the corner starts to curve.
-    let past = |place: usize| {
-        let from_edge = place.min(size - 1 - place) as f32 + 0.5;
-        (radius - from_edge).max(0.0)
-    };
-    for (index, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let (x, y) = (past(index % size), past(index / size));
-        if x > 0.0 && y > 0.0 {
-            // Pixels right on the curve are partly see-through, so it looks smooth.
-            let solid = (radius - x.hypot(y) + 0.5).clamp(0.0, 1.0);
-            for part in pixel {
-                *part = (*part as f32 * solid).round() as u8;
-            }
-        }
-    }
-}
+/// Reads an image file, and makes it `size` pixels wide and high.
 fn open(file: &[u8], size: u32) -> Result<IWICFormatConverter> {
     unsafe {
         let tools: IWICImagingFactory =
@@ -70,6 +52,26 @@ fn open(file: &[u8], size: u32) -> Result<IWICFormatConverter> {
         )?;
 
         Ok(converted)
+    }
+}
+
+/// Makes the corners of a picture see-through. Doing this once, when it's loaded,
+/// means that drawing it takes no longer than a square one.
+fn round_corners(pixels: &mut [u8], size: usize, radius: f32) {
+    // How far a pixel is past the point where the corner starts to curve.
+    let past = |place: usize| {
+        let from_edge = place.min(size - 1 - place) as f32 + 0.5;
+        (radius - from_edge).max(0.0)
+    };
+    for (index, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (past(index % size), past(index / size));
+        if x > 0.0 && y > 0.0 {
+            // Pixels right on the curve are partly see-through, so it looks smooth.
+            let solid = (radius - x.hypot(y) + 0.5).clamp(0.0, 1.0);
+            for part in pixel {
+                *part = (*part as f32 * solid).round() as u8;
+            }
+        }
     }
 }
 

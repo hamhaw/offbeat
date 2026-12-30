@@ -2,7 +2,8 @@
 
 use windows::core::Result;
 
-use crate::canvas::{Canvas, Shape, area, fade, mix};
+use crate::canvas::{Canvas, Shape, area};
+use crate::colors::{fade, mix};
 use crate::media::{Action, NowPlaying, Repeat};
 
 /// The solid block behind a button that's on, or under the mouse.

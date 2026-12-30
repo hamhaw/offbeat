@@ -15,7 +15,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::spotify_app;
 use windows::Data::Json::{JsonObject, JsonValue, JsonValueType};
 use windows::Foundation::{Uri, WwwFormUrlDecoder};
 use windows::Security::Cryptography::Core::HashAlgorithmProvider;
@@ -33,6 +32,8 @@ use windows::Win32::Security::Credentials::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{Array, Error, HRESULT, HSTRING, PCWSTR, PWSTR, Result, h, w};
+
+use crate::spotify_app;
 
 const SIGN_IN_PAGE: &str = "https://accounts.spotify.com/authorize";
 const KEY_PAGE: &str = "https://accounts.spotify.com/api/token";

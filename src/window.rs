@@ -31,7 +31,7 @@ use windows::core::{PCWSTR, Result, w};
 use crate::app::{handle_waiting_input, report};
 use crate::buttons::{Button, FADE_SECONDS, fade_buttons};
 use crate::media::{Action, NowPlaying, Progress};
-use crate::paint::{BUTTONS, Change, Motion, Painter};
+use crate::paint::{BUTTONS, Change, Motion, Painter, ease};
 use crate::panel;
 use crate::panel_paint::PANEL_BUTTONS;
 use crate::playlists;
@@ -56,6 +56,42 @@ pub const ACCOUNT_NEWS: u32 = WM_APP + 6;
 
 // Windows' message for "the mouse has left".
 pub const WM_MOUSELEAVE: u32 = 0x02A3;
+
+// Sizes at 100% display scaling. They're scaled up for sharper screens.
+pub const BAR_WIDTH: i32 = 412;
+const HEIGHT: i32 = 40;
+const GAP: i32 = 8;
+
+// Our number for the fade's timer, and how often to ask for it to go off.
+const FADE_TIMER: usize = 1;
+pub const FADE_TIMER_MS: u32 = 10;
+
+/// How fast long text scrolls, in pixels per second.
+const SCROLL_SPEED: f32 = 40.0;
+const SCROLL_TIMER: usize = 2;
+const SCROLL_TIMER_MS: u32 = 10;
+// How long to wait before scrolling, for a new song and for the mouse.
+const NEW_SONG_DELAY_MS: u32 = 2000;
+const MOUSE_DELAY_MS: u32 = 300;
+/// How long to rest before scrolling the same song again.
+const SCROLL_REST_MS: u32 = 5000;
+
+// How often to move the progress line along.
+const PROGRESS_TIMER: usize = 3;
+const PROGRESS_TIMER_MS: u32 = 1000;
+
+// The longest that the bar waits for a song before it opens anyway.
+const OPEN_TIMER: usize = 4;
+const OPEN_TIMER_MS: u32 = 600;
+/// How long the bar takes to open.
+const OPEN_SECONDS: f32 = 0.45;
+
+/// How long the bar takes to slide to a new place.
+const SLIDE_SECONDS: f32 = 0.2;
+/// How long a song takes to make way for the next one.
+const CHANGE_SECONDS: f32 = 0.25;
+/// How soon after pressing previous a new song counts as the previous one.
+const BACK_SECONDS: f32 = 2.0;
 
 /// What text that's too long is doing.
 #[derive(Clone, Copy, PartialEq)]
@@ -147,42 +183,6 @@ thread_local! {
     // The icons by the clock, and the bar to tell when they move.
     static FOLLOWING: Cell<Option<(HWND, HWND)>> = const { Cell::new(None) };
 }
-
-// Sizes at 100% display scaling. They're scaled up for sharper screens.
-pub const BAR_WIDTH: i32 = 412;
-const HEIGHT: i32 = 40;
-const GAP: i32 = 8;
-
-// Our number for the fade's timer, and how often to ask for it to go off.
-const FADE_TIMER: usize = 1;
-pub const FADE_TIMER_MS: u32 = 10;
-
-/// How fast long text scrolls, in pixels per second.
-const SCROLL_SPEED: f32 = 40.0;
-const SCROLL_TIMER: usize = 2;
-const SCROLL_TIMER_MS: u32 = 10;
-// How long to wait before scrolling, for a new song and for the mouse.
-const NEW_SONG_DELAY_MS: u32 = 2000;
-const MOUSE_DELAY_MS: u32 = 300;
-/// How long to rest before scrolling the same song again.
-const SCROLL_REST_MS: u32 = 5000;
-
-// How often to move the progress line along.
-const PROGRESS_TIMER: usize = 3;
-const PROGRESS_TIMER_MS: u32 = 1000;
-
-// The longest that the bar waits for a song before it opens anyway.
-const OPEN_TIMER: usize = 4;
-const OPEN_TIMER_MS: u32 = 600;
-/// How long the bar takes to open.
-const OPEN_SECONDS: f32 = 0.45;
-
-/// How long the bar takes to slide to a new place.
-const SLIDE_SECONDS: f32 = 0.2;
-/// How long a song takes to make way for the next one.
-const CHANGE_SECONDS: f32 = 0.25;
-/// How soon after pressing previous a new song counts as the previous one.
-const BACK_SECONDS: f32 = 2.0;
 
 /// Puts the bar on the taskbar.
 pub fn open_bar() -> Result<()> {
@@ -366,7 +366,100 @@ extern "system" fn something_moved(
     }
 }
 
+/// Drawing, opening and moving along.
 impl Bar {
+    fn paint(&mut self) -> Result<()> {
+        let is_playing = self.is_playing();
+        let motion = Motion {
+            glow: self.glow,
+            scroll: self.scrolled(),
+            progress: self.progress.map(|progress| progress.now(is_playing)),
+            change: self.change.as_ref().map(|change| Change {
+                done: change.done(),
+                backwards: change.backwards,
+                old_scroll: change.old_scroll,
+            }),
+        };
+        if self.painter.draw(self.song.as_ref(), &motion).is_err() {
+            // Windows can take the canvas away, so make a new one and retry.
+            let opened = self.painter.opened;
+            self.painter = Painter::new(self.window)?;
+            self.painter.opened = opened;
+            report(self.load_song());
+            self.painter.draw(self.song.as_ref(), &motion)?;
+        }
+        panel::draw(&motion);
+        Ok(())
+    }
+
+    /// Starts the opening animation, unless that has already happened. The timer
+    /// keeps calling this until the bar is open, so it can't get stuck halfway.
+    fn open(&mut self) -> Result<()> {
+        match self.opening {
+            Opening::Waiting => {}
+            Opening::Moving(_) => return self.animate(),
+            Opening::Done => return Ok(()),
+        }
+        // Nobody can see it behind a game, so be ready straight away.
+        if is_fullscreen() {
+            return self.finish_opening();
+        }
+        // Draw the song first, as the steps only show more and more of that.
+        self.paint()?;
+        self.opening = Opening::Moving(Instant::now());
+        self.animate()
+    }
+
+    fn open_step(&mut self, start: Instant) -> Result<()> {
+        let done = (start.elapsed().as_secs_f32() / OPEN_SECONDS).min(1.0);
+        self.painter.opened = ease(done);
+        if done == 1.0 {
+            return self.finish_opening();
+        }
+        self.painter.show()
+    }
+
+    fn finish_opening(&mut self) -> Result<()> {
+        let _ = unsafe { KillTimer(Some(self.window), OPEN_TIMER) };
+        self.opening = Opening::Done;
+        self.painter.opened = 1.0;
+        self.paint()
+    }
+
+    /// Starts the steps below, unless they're already running.
+    fn animate(&mut self) -> Result<()> {
+        if self.is_animating {
+            return Ok(());
+        }
+        self.next_frame()
+    }
+
+    /// Does one step of whatever is sliding, once each time the screen refreshes.
+    fn next_frame(&mut self) -> Result<()> {
+        self.is_animating = false;
+        if let Opening::Moving(start) = self.opening {
+            self.open_step(start)?;
+        }
+        if self.slide.is_some() {
+            self.slide_step()?;
+        }
+        if self.change.is_some() {
+            self.change_step()?;
+        }
+        let is_opening = matches!(self.opening, Opening::Moving(_));
+        if self.slide.is_none() && self.change.is_none() && !is_opening {
+            return Ok(());
+        }
+        unsafe {
+            // Wait for the screen to show this step, which takes a few thousandths
+            // of a second, then ask for the next one.
+            DwmFlush()?;
+            PostMessageW(Some(self.window), NEXT_FRAME, WPARAM(0), LPARAM(0))?;
+        }
+        self.is_animating = true;
+        Ok(())
+    }
+
     /// Collects the worker's news, and redraws the bar if there is any.
     fn refresh(&mut self) -> Result<()> {
         let news = self.worker.news();
@@ -404,39 +497,56 @@ impl Bar {
         self.paint()
     }
 
-    /// Starts the opening animation, unless that has already happened. The timer
-    /// keeps calling this until the bar is open, so it can't get stuck halfway.
-    fn open(&mut self) -> Result<()> {
-        match self.opening {
-            Opening::Waiting => {}
-            Opening::Moving(_) => return self.animate(),
-            Opening::Done => return Ok(()),
+    /// Starts sliding to our new place, now that the icons have moved.
+    fn start_slide(&mut self) -> Result<()> {
+        let spot = find_spot(self.taskbar)?;
+        // Nobody can see the bar behind a game, so go straight there.
+        if spot.x == self.x || is_fullscreen() {
+            self.slide = None;
+            self.x = spot.x;
+            return move_to(self.window, &spot);
         }
-        // Nobody can see it behind a game, so be ready straight away.
-        if is_fullscreen() {
-            return self.finish_opening();
+        // Windows can mention the same move several times. Only start again if
+        // we're going somewhere new.
+        if self.slide.as_ref().is_none_or(|slide| slide.to != spot.x) {
+            self.slide = Some(Slide {
+                from: self.x,
+                to: spot.x,
+                start: Instant::now(),
+            });
         }
-        // Draw the song first, as the steps only show more and more of that.
-        self.paint()?;
-        self.opening = Opening::Moving(Instant::now());
         self.animate()
     }
 
-    fn open_step(&mut self, start: Instant) -> Result<()> {
-        let done = (start.elapsed().as_secs_f32() / OPEN_SECONDS).min(1.0);
-        // Start quickly and slow down towards the end, like the other slides.
-        self.painter.opened = 1.0 - (1.0 - done).powi(3);
-        if done == 1.0 {
-            return self.finish_opening();
-        }
-        self.painter.show()
-    }
+    /// Moves the bar a little further. This only moves the picture that Windows
+    /// already has, so nothing is redrawn.
+    fn slide_step(&mut self) -> Result<()> {
+        let Some(slide) = &self.slide else {
+            return Ok(());
+        };
+        let done = (slide.start.elapsed().as_secs_f32() / SLIDE_SECONDS).min(1.0);
+        let eased = ease(done);
+        let distance = (slide.to - slide.from) as f32;
 
-    fn finish_opening(&mut self) -> Result<()> {
-        let _ = unsafe { KillTimer(Some(self.window), OPEN_TIMER) };
-        self.opening = Opening::Done;
-        self.painter.opened = 1.0;
-        self.paint()
+        let mut spot = find_spot(self.taskbar)?;
+        spot.x = slide.from + (distance * eased).round() as i32;
+        self.x = spot.x;
+        move_to(self.window, &spot)?;
+        panel::follow_bar();
+
+        if done == 1.0 {
+            self.slide = None;
+        }
+        Ok(())
+    }
+}
+
+/// The song.
+impl Bar {
+    /// Gives the painter the current song, to get it ready for drawing.
+    fn load_song(&mut self) -> Result<()> {
+        panel::set_song(self.song.as_ref());
+        self.painter.set_song(self.song.as_ref())
     }
 
     fn change_song(&mut self, song: Option<NowPlaying>) -> Result<()> {
@@ -501,40 +611,6 @@ impl Bar {
         self.paint()
     }
 
-    /// Starts the steps below, unless they're already running.
-    fn animate(&mut self) -> Result<()> {
-        if self.is_animating {
-            return Ok(());
-        }
-        self.next_frame()
-    }
-
-    /// Does one step of whatever is sliding, once each time the screen refreshes.
-    fn next_frame(&mut self) -> Result<()> {
-        self.is_animating = false;
-        if let Opening::Moving(start) = self.opening {
-            self.open_step(start)?;
-        }
-        if self.slide.is_some() {
-            self.slide_step()?;
-        }
-        if self.change.is_some() {
-            self.change_step()?;
-        }
-        let is_opening = matches!(self.opening, Opening::Moving(_));
-        if self.slide.is_none() && self.change.is_none() && !is_opening {
-            return Ok(());
-        }
-        unsafe {
-            // Wait for the screen to show this step, which takes a few thousandths
-            // of a second, then ask for the next one.
-            DwmFlush()?;
-            PostMessageW(Some(self.window), NEXT_FRAME, WPARAM(0), LPARAM(0))?;
-        }
-        self.is_animating = true;
-        Ok(())
-    }
-
     fn is_playing(&self) -> bool {
         self.song.as_ref().is_some_and(|song| song.is_playing)
     }
@@ -547,49 +623,20 @@ impl Bar {
         self.paint()
     }
 
-    /// Starts sliding to our new place, now that the icons have moved.
-    fn start_slide(&mut self) -> Result<()> {
-        let spot = find_spot(self.taskbar)?;
-        // Nobody can see the bar behind a game, so go straight there.
-        if spot.x == self.x || is_fullscreen() {
-            self.slide = None;
-            self.x = spot.x;
-            return move_to(self.window, &spot);
+    /// Jumps to another part of the song. `share` is how far through, from 0 to 1.
+    fn jump(&mut self, share: f32) -> Result<()> {
+        if let Some(progress) = &self.progress {
+            let progress = progress.jump(share);
+            self.worker.ask(Action::JumpTo(progress.position));
+            // Show it straight away, instead of waiting for Spotify to agree.
+            self.progress = Some(progress);
         }
-        // Windows can mention the same move several times. Only start again if
-        // we're going somewhere new.
-        if self.slide.as_ref().is_none_or(|slide| slide.to != spot.x) {
-            self.slide = Some(Slide {
-                from: self.x,
-                to: spot.x,
-                start: Instant::now(),
-            });
-        }
-        self.animate()
+        self.paint()
     }
+}
 
-    /// Moves the bar a little further. This only moves the picture that Windows
-    /// already has, so nothing is redrawn.
-    fn slide_step(&mut self) -> Result<()> {
-        let Some(slide) = &self.slide else {
-            return Ok(());
-        };
-        let done = (slide.start.elapsed().as_secs_f32() / SLIDE_SECONDS).min(1.0);
-        // Start quickly and slow down towards the end, which looks smoother.
-        let eased = 1.0 - (1.0 - done).powi(3);
-        let distance = (slide.to - slide.from) as f32;
-
-        let mut spot = find_spot(self.taskbar)?;
-        spot.x = slide.from + (distance * eased).round() as i32;
-        self.x = spot.x;
-        move_to(self.window, &spot)?;
-        panel::follow_bar();
-
-        if done == 1.0 {
-            self.slide = None;
-        }
-        Ok(())
-    }
+/// Scrolling long text.
+impl Bar {
     /// Scrolls the title and artist round once, after a short wait. Does nothing
     /// if they both fit, or are already moving.
     fn start_scroll(&mut self, delay_ms: u32) -> Result<()> {
@@ -644,19 +691,10 @@ impl Bar {
             _ => 0.0,
         }
     }
+}
 
-    /// Gives the painter the current song, to get it ready for drawing.
-    fn load_song(&mut self) -> Result<()> {
-        panel::set_song(self.song.as_ref());
-        self.painter.set_song(self.song.as_ref())
-    }
-
-    /// Finds the button at this spot. There are none while nothing is playing.
-    fn button_at(&self, x: i32) -> Option<Button> {
-        self.song.as_ref()?;
-        self.painter.button_at(x)
-    }
-
+/// The mouse and the buttons.
+impl Bar {
     /// Reacts to the mouse moving over the bar.
     fn mouse_moved(&mut self, x: i32) -> Result<()> {
         self.remember_focus();
@@ -674,6 +712,12 @@ impl Bar {
     fn mouse_left(&mut self) -> Result<()> {
         self.on_text = false;
         self.hover(None)
+    }
+
+    /// Finds the button at this spot. There are none while nothing is playing.
+    fn button_at(&self, x: i32) -> Option<Button> {
+        self.song.as_ref()?;
+        self.painter.button_at(x)
     }
 
     /// Remembers which button the mouse is on, and starts a fade if that changed.
@@ -704,22 +748,6 @@ impl Bar {
         self.paint()
     }
 
-    /// Notes which window you're using, so we can go back to it after a click.
-    fn remember_focus(&mut self) {
-        let current = unsafe { GetForegroundWindow() };
-        if !current.is_invalid() {
-            self.last_used = current;
-        }
-    }
-
-    /// Clicking the bar takes the keyboard away from the app you're using, so
-    /// this gives it back.
-    fn return_focus(&self) {
-        unsafe {
-            let _ = SetForegroundWindow(self.last_used);
-        }
-    }
-
     /// Presses the button at this spot. Anywhere else opens the panel.
     fn click(&mut self, x: i32) -> Result<()> {
         if let Some(button) = self.button_at(x) {
@@ -746,39 +774,20 @@ impl Bar {
         }
     }
 
-    /// Jumps to another part of the song. `share` is how far through, from 0 to 1.
-    fn jump(&mut self, share: f32) -> Result<()> {
-        if let Some(progress) = &self.progress {
-            let progress = progress.jump(share);
-            self.worker.ask(Action::JumpTo(progress.position));
-            // Show it straight away, instead of waiting for Spotify to agree.
-            self.progress = Some(progress);
+    /// Notes which window you're using, so we can go back to it after a click.
+    fn remember_focus(&mut self) {
+        let current = unsafe { GetForegroundWindow() };
+        if !current.is_invalid() {
+            self.last_used = current;
         }
-        self.paint()
     }
 
-    fn paint(&mut self) -> Result<()> {
-        let is_playing = self.is_playing();
-        let motion = Motion {
-            glow: self.glow,
-            scroll: self.scrolled(),
-            progress: self.progress.map(|progress| progress.now(is_playing)),
-            change: self.change.as_ref().map(|change| Change {
-                done: change.done(),
-                backwards: change.backwards,
-                old_scroll: change.old_scroll,
-            }),
-        };
-        if self.painter.draw(self.song.as_ref(), &motion).is_err() {
-            // Windows can take the canvas away, so make a new one and retry.
-            let opened = self.painter.opened;
-            self.painter = Painter::new(self.window)?;
-            self.painter.opened = opened;
-            report(self.load_song());
-            self.painter.draw(self.song.as_ref(), &motion)?;
+    /// Clicking the bar takes the keyboard away from the app you're using, so
+    /// this gives it back.
+    fn return_focus(&self) {
+        unsafe {
+            let _ = SetForegroundWindow(self.last_used);
         }
-        panel::draw(&motion);
-        Ok(())
     }
 }
 
@@ -810,7 +819,8 @@ pub fn repaint_bar() {
     with_bar(Bar::paint);
 }
 
-/// Draws the bar again after you've changed Windows' colours.
+/// Draws the bar again after you've picked another theme, or changed Windows'
+/// colours.
 pub fn recolor_bar() {
     with_bar(|bar| {
         bar.painter.update_colors();

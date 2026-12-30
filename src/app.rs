@@ -26,6 +26,7 @@ use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::account;
 use crate::folders;
+use crate::panel;
 use crate::settings;
 use crate::setup;
 use crate::startup;
@@ -36,7 +37,7 @@ use crate::window::{close_bar, open_bar, recolor_bar, repaint_bar};
 const MENU_WANTED: u32 = WM_APP + 2;
 /// And for "there's something new about updates".
 pub const UPDATE_NEWS: u32 = WM_APP + 3;
-/// And for "Windows' colours may have changed".
+/// And for "Windows' colours or our theme may have changed".
 const COLORS_CHANGED: u32 = WM_APP + 4;
 
 /// How many pieces of mouse and keyboard news to handle in one go.
@@ -61,6 +62,7 @@ const QUIT: usize = 2;
 const DISCONNECT: usize = 3;
 const REMEMBER_PLAYLISTS: usize = 4;
 const DISCONNECT_AND_DELETE: usize = 5;
+const CLASSIC: usize = 6;
 
 /// Runs the app until you choose Quit.
 pub fn run() -> Result<()> {
@@ -110,6 +112,16 @@ pub fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Switches between the Acrylic and Classic themes. The windows change as soon as
+/// everything that's busy now is done.
+pub fn switch_theme() -> Result<()> {
+    settings::set_classic(!settings::is_classic())?;
+    unsafe {
+        let window = FindWindowW(CLASS, PCWSTR::null())?;
+        PostMessageW(Some(window), COLORS_CHANGED, WPARAM(0), LPARAM(0))
+    }
 }
 
 /// Quits, as soon as everything that's busy now is done.
@@ -213,8 +225,10 @@ fn open_menu(window: HWND) -> Result<()> {
         let _ = SetForegroundWindow(window);
 
         let mut picked = show_menu(window, mouse)?;
-        while picked == START_WITH_WINDOWS || picked == REMEMBER_PLAYLISTS {
-            report(if picked == REMEMBER_PLAYLISTS {
+        while matches!(picked, START_WITH_WINDOWS | REMEMBER_PLAYLISTS | CLASSIC) {
+            report(if picked == CLASSIC {
+                switch_theme()
+            } else if picked == REMEMBER_PLAYLISTS {
                 settings::set_remember_playlists(!settings::remembers_playlists())
             } else if startup::is_on() {
                 startup::turn_off()
@@ -255,6 +269,8 @@ fn show_menu(window: HWND, position: POINT) -> Result<usize> {
         let remembers = tick(settings::remembers_playlists());
         let label = w!("Remember open playlists");
         AppendMenuW(menu, remembers, REMEMBER_PLAYLISTS, label)?;
+        let is_classic = tick(settings::is_classic());
+        AppendMenuW(menu, is_classic, CLASSIC, w!("Classic theme"))?;
         if account::saved_id().is_some() {
             let label = w!("Disconnect Spotify");
             if folders::are_saved() {
@@ -309,6 +325,7 @@ extern "system" fn handle_message(
                 LRESULT(0)
             }
             COLORS_CHANGED => {
+                panel::update_theme();
                 recolor_bar();
                 LRESULT(0)
             }

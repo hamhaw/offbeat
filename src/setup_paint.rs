@@ -7,10 +7,8 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::core::Result;
 
 use crate::account::ADDRESS;
-use crate::canvas::{
-    BACKGROUND, Canvas, DANGER, DIVIDER, LINE_HEIGHT, MUTED, OUTLINE, Paragraph, RED, Shape, TEXT,
-    area, fade, mix,
-};
+use crate::canvas::{Canvas, LINE_HEIGHT, Paragraph, Shape, area};
+use crate::colors::{BACKGROUND, DANGER, DIVIDER, MUTED, OUTLINE, RED, TEXT, fade, mix};
 use crate::setup::{self, Part, Press};
 
 // Sizes at 100% display scaling.
@@ -386,7 +384,7 @@ impl SetupPainter {
             Style::Quit => {
                 // It fades to solid red, and its words from red to white.
                 let light = self.quit_light;
-                canvas.fill(space, fade(mix(BACKGROUND, DANGER, light), solid))?;
+                canvas.fill(space, fade(DANGER, light * solid))?;
                 canvas.draw_outline(space, fade(mix(RED, DANGER, light), solid))?;
                 color = mix(RED, TEXT, light);
                 let left = button.label.left - POWER_ROOM;

@@ -15,9 +15,9 @@ use windows::core::Result;
 
 use crate::buttons::PLAY_ICON;
 use crate::canvas::{
-    BACKGROUND, Canvas, DIVIDER, LINE_HEIGHT, MUTED, OUTLINE, PLAYING, Paragraph, RAISED,
-    SCROLL_GAP, SMALL_COVER_RADIUS, Shape, TEXT, area, fade, mix,
+    Canvas, LINE_HEIGHT, Paragraph, SCROLL_GAP, SMALL_COVER_RADIUS, Shape, TextPicture, area,
 };
+use crate::colors::{BACKGROUND, DIVIDER, MUTED, OUTLINE, RAISED, TEXT, fade, mix};
 use crate::playlists::{self, Item, LIST_TOP, Menu, Page, PageButton, ROW_HEIGHT, Row};
 use crate::source::LINK_WORDS;
 use crate::text_box::TextBox;
@@ -53,7 +53,12 @@ const BRACKET_LENGTH: f32 = 5.0;
 /// The space on both sides of the sound wave.
 const WAVE_GAP: f32 = 7.0;
 const WAVE_LEFT: f32 = RIGHT - WAVE_GAP - WAVE_WIDTH;
+/// How far a row's text is below its top.
+const TEXT_DOWN: f32 = (ROW_HEIGHT - LINE_HEIGHT) / 2.0;
+/// Where a folder's name starts, after its arrow.
 const FOLDER_NAME_LEFT: f32 = LEFT + EDGE + ICON_SIZE + 4.0;
+/// How many names to keep ready, which is several times what fits in sight.
+const MOST_NAMES: usize = 60;
 
 // The buttons around the list.
 const BUTTON_HEIGHT: f32 = 28.0;
@@ -127,6 +132,36 @@ struct Field {
     scroll: f32,
 }
 
+impl Field {
+    /// `before` is what this text box looked like until now.
+    fn new(canvas: &Canvas, typed: &TextBox, room: f32, before: Option<&Field>) -> Result<Self> {
+        let letters = typed.text();
+        // Far more room than it needs, so that all of it is there.
+        let text = canvas.prepare_row(&letters, 10_000.0)?;
+        let mut places = Vec::new();
+        // We show capitals, and those can take up more letters: ß becomes SS.
+        let mut letter = 0;
+        for small in letters.chars() {
+            places.push(text.cursor_at(letter)?);
+            letter += small.to_uppercase().map(char::len_utf16).sum::<usize>();
+        }
+        places.push(text.width);
+        let cursor = typed.cursor();
+        let before = before.map_or(0.0, |before| before.scroll);
+        Ok(Self {
+            scroll: scroll_to(places[cursor], text.width, room, before),
+            text,
+            places,
+            cursor,
+            selection: typed.selection(),
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.places.len() == 1
+    }
+}
+
 /// The texts around the list, which change along with the page.
 struct Words {
     heading: Paragraph,
@@ -149,10 +184,14 @@ struct Words {
 
 /// A folder's name, how many playlists it has, and whether it's open.
 struct FolderWords {
-    name: Paragraph,
+    name: TextPicture,
     count: Paragraph,
     is_open: bool,
 }
+
+/// Which playlist a name belongs to, how much room it has, and whether it's in a
+/// folder.
+type NameKey = (usize, u32, bool);
 
 /// How lit up a row and its play button are by the mouse, from 0 to 1.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -177,8 +216,7 @@ pub struct ListPainter {
     words: Option<Words>,
     folders: HashMap<usize, FolderWords>,
     no_folder: Option<Paragraph>,
-    // The names, by playlist and by how much room they have.
-    names: HashMap<(usize, u32), Paragraph>,
+    names: HashMap<NameKey, TextPicture>,
     covers: HashMap<usize, ID2D1Bitmap>,
     /// Whether you've clicked the text box, so that typing goes there.
     pub is_typing: bool,
@@ -216,10 +254,16 @@ impl ListPainter {
             self.folders.clear();
             self.words = Some(prepare_words(canvas, self.words.as_ref())?);
         }
-        for row in playlists::rows() {
+        let rows = playlists::rows();
+        if self.names.len() > MOST_NAMES {
+            // Keep only the ones in sight, so that a long list doesn't fill the memory.
+            let is_in_sight = |index| rows.iter().any(|row| row.item == Item::Playlist(index));
+            self.names.retain(|(index, ..), _| is_in_sight(*index));
+        }
+        for row in rows {
             match row.item {
                 Item::Playlist(index) => {
-                    self.prepare_playlist(canvas, index, name_room(row.is_inside))?;
+                    self.prepare_playlist(canvas, index, row.is_inside)?;
                 }
                 Item::Folder(index) => {
                     if let Entry::Vacant(place) = self.folders.entry(index) {
@@ -234,14 +278,15 @@ impl ListPainter {
             }
         }
         if let Page::Move(index) = playlists::page() {
-            self.prepare_playlist(canvas, index, name_room(false))?;
+            self.prepare_playlist(canvas, index, false)?;
         }
         Ok(())
     }
 
-    fn prepare_playlist(&mut self, canvas: &Canvas, index: usize, room: f32) -> Result<()> {
-        if let Entry::Vacant(place) = self.names.entry((index, room as u32)) {
-            place.insert(canvas.prepare_row(&playlists::name(index), room)?);
+    fn prepare_playlist(&mut self, canvas: &Canvas, index: usize, is_inside: bool) -> Result<()> {
+        if let Entry::Vacant(place) = self.names.entry(name_key(index, is_inside)) {
+            let name = canvas.prepare_row(&playlists::name(index), name_room(is_inside))?;
+            place.insert(canvas.picture_of(&name, name_left(is_inside), TEXT_DOWN)?);
         }
         let size = (COVER_SIZE * canvas.scale).round() as u32;
         let radius = SMALL_COVER_RADIUS * canvas.scale;
@@ -414,19 +459,24 @@ impl ListPainter {
         name.scroll = scroll;
         let item = Item::Playlist(name.key.1);
         let row = playlists::rows().into_iter().find(|row| row.item == item)?;
-        let top = row.top.max(LIST_TOP);
-        let bottom = (row.top + ROW_HEIGHT).min(LIST_TOP + playlists::list_height());
-        Some(area(LEFT, top, ROOM, bottom - top))
+        Some(part_in_sight(&row, LEFT, ROOM))
+    }
+
+    /// Whether something may be on top of the rows, so that they can't be drawn on
+    /// their own.
+    fn is_covered(&self, rows: &[Row]) -> bool {
+        let has_message = (self.words.as_ref()).is_some_and(|words| words.message.is_some());
+        has_message
+            || playlists::menu().is_some()
+            || self.anchor.is_some()
+            || rows.iter().any(|row| row.is_dragged)
     }
 
     /// Draws only the row under the mouse again. Like `draw_wave`, it says no if
     /// something may be on top of it.
     pub fn draw_pointed(&self, canvas: &Canvas, pointed: Option<Pointed>) -> Result<bool> {
-        let has_message = (self.words.as_ref()).is_some_and(|words| words.message.is_some());
         let rows = playlists::rows();
-        let has_menu = playlists::menu().is_some();
-        if has_message || has_menu || self.anchor.is_some() || rows.iter().any(|row| row.is_dragged)
-        {
+        if self.is_covered(&rows) {
             return Ok(false);
         }
         let row = pointed.and_then(|pointed| rows.into_iter().find(|row| row.item == pointed.item));
@@ -443,20 +493,15 @@ impl ListPainter {
             return None;
         }
         let row = playlists::rows().into_iter().find(|row| row.is_playing)?;
-        let top = row.top.max(LIST_TOP);
-        let bottom = (row.top + ROW_HEIGHT).min(LIST_TOP + playlists::list_height());
-        Some(area(WAVE_LEFT, top, WAVE_WIDTH, bottom - top))
+        Some(part_in_sight(&row, WAVE_LEFT, WAVE_WIDTH))
     }
 
     /// Draws only the sound wave again, because it moves all the time and drawing
     /// the whole list takes much longer. Says no if something is on top of it, as
     /// then the whole list has to be drawn.
     pub fn draw_wave(&self, canvas: &Canvas, pointed: Option<Pointed>) -> Result<bool> {
-        let has_message = (self.words.as_ref()).is_some_and(|words| words.message.is_some());
         let rows = playlists::rows();
-        let has_menu = playlists::menu().is_some();
-        if has_message || has_menu || self.anchor.is_some() || rows.iter().any(|row| row.is_dragged)
-        {
+        if self.is_covered(&rows) {
             return Ok(false);
         }
         let Some(row) = rows.into_iter().find(|row| row.is_playing) else {
@@ -468,9 +513,12 @@ impl ListPainter {
         }
         // On a whole pixel, like the row itself.
         let top = (row.top * canvas.scale).round() / canvas.scale;
-        canvas.fill(area(WAVE_LEFT, top, WAVE_WIDTH, ROW_HEIGHT), PLAYING)?;
-        self.wave
-            .draw(canvas, WAVE_LEFT, top + ROW_HEIGHT / 2.0, TEXT)?;
+        canvas.fill(
+            area(WAVE_LEFT, top, WAVE_WIDTH, ROW_HEIGHT),
+            canvas.colors.playing_row,
+        )?;
+        let middle = top + ROW_HEIGHT / 2.0;
+        self.wave.draw(canvas, WAVE_LEFT, middle, TEXT)?;
         Ok(true)
     }
 
@@ -529,7 +577,7 @@ impl ListPainter {
                 canvas.fill(space, fade(TEXT, solid))?;
                 color = BACKGROUND;
             }
-            let top = space.top + (ROW_HEIGHT - LINE_HEIGHT) / 2.0;
+            let top = space.top + TEXT_DOWN;
             for (_, label) in labels.iter().filter(|label| label.0 == button) {
                 canvas.draw_paragraph(label, space.left + MENU_INDENT, top, fade(color, solid))?;
             }
@@ -706,7 +754,6 @@ impl ListPainter {
     ) -> Result<()> {
         // Stay on whole pixels, or the text would shimmer while it moves.
         let top = (row.top * canvas.scale).round() / canvas.scale;
-        let text_top = top + (ROW_HEIGHT - LINE_HEIGHT) / 2.0;
         let glow = self.glow.get(&row.item).copied().unwrap_or_default();
         let is_picked = row.is_selected && !row.is_playing;
         let light = if row.is_dragged || row.is_held || is_picked {
@@ -714,96 +761,139 @@ impl ListPainter {
         } else {
             glow.row
         };
-        let back = if row.is_playing {
-            PLAYING
+        let space = area(LEFT, top, ROOM, ROW_HEIGHT);
+        if row.is_dragged {
+            // It moves over the others, so hide them.
+            canvas.fill(space, fade(BACKGROUND, solid))?;
+        }
+        let (back, strength) = if row.is_playing {
+            (canvas.colors.playing_row, 1.0)
         } else {
-            mix(BACKGROUND, RAISED, light)
+            (canvas.colors.lit_row, light)
         };
-        canvas.fill(area(LEFT, top, ROOM, ROW_HEIGHT), fade(back, solid))?;
+        canvas.fill(space, fade(back, back.a * strength * solid))?;
 
-        match row.item {
-            Item::Playlist(index) => {
-                let is_pointed = pointed.is_some();
-                self.draw_playlist(canvas, index, row.is_inside, top, solid, is_pointed)?;
-            }
-            Item::Folder(index) => {
-                if let Some(folder) = self.folders.get(&index) {
-                    // On the page for moving, they don't open.
-                    let mut left = LEFT + EDGE;
-                    let new_name = (self.words.as_ref())
-                        .and_then(|words| words.new_name.as_ref())
-                        .filter(|_| playlists::renaming() == Some(index));
-                    if page == Page::List {
-                        // It's closed for as long as you drag it.
-                        let icon = if folder.is_open && !row.is_dragged {
-                            OPEN_ICON
-                        } else {
-                            CLOSED_ICON
-                        };
-                        canvas.draw_icon(icon, left, top + END_GAP, fade(TEXT, solid))?;
-                        left = FOLDER_NAME_LEFT;
-                        if let Some(name) = new_name {
-                            // The name is a text box now, with a line below it.
-                            let line = area(left, top + ROW_HEIGHT - 1.0, RIGHT - left, 1.0);
-                            canvas.fill(line, fade(TEXT, solid))?;
-                            self.draw_field(canvas, name, left, text_top, true, solid)?;
-                        } else {
-                            let count = &folder.count;
-                            let left = (RIGHT - EDGE - count.width).round();
-                            canvas.draw_paragraph(count, left, text_top, fade(MUTED, solid))?;
-                        }
-                    }
-                    if new_name.is_none() {
-                        canvas.draw_paragraph(&folder.name, left, text_top, fade(TEXT, solid))?;
-                    }
-                }
-            }
-            Item::NoFolder => {
-                if let Some(text) = &self.no_folder {
-                    canvas.draw_paragraph(text, LEFT + EDGE, text_top, fade(MUTED, solid))?;
-                }
+        // What's at the right end takes the place of a long name.
+        // `name_left` is how much of the name you still see there.
+        let name_left = if page != Page::List {
+            0.0
+        } else if !has_end(row) {
+            1.0
+        } else if row.is_playing {
+            light * (1.0 - light) // from the wave to the play button
+        } else {
+            1.0 - light
+        };
+        let end_left = if page == Page::List && row.is_playing && light < 1.0 {
+            END_LEFT.min(WAVE_LEFT - WAVE_GAP) // the wave needs a bit more
+        } else {
+            END_LEFT
+        };
+        if name_left == 1.0 {
+            self.draw_name(canvas, page, row, top, solid, pointed.is_some())?;
+        } else {
+            let before = area(LEFT, top, end_left - LEFT, ROW_HEIGHT);
+            canvas.inside(before, || {
+                self.draw_name(canvas, page, row, top, solid, pointed.is_some())
+            })?;
+            if name_left > 0.0 {
+                let end = area(end_left, top, RIGHT - end_left, ROW_HEIGHT);
+                canvas.inside(end, || {
+                    self.draw_name(canvas, page, row, top, solid * name_left, pointed.is_some())
+                })?;
             }
         }
 
-        // The right end: a tick, or a play button.
         if page != Page::List {
-            // This covers the end of a long name.
-            let end = area(END_LEFT, top, ROW_HEIGHT, ROW_HEIGHT);
-            canvas.fill(end, fade(back, solid))?;
-            let gap = (ROW_HEIGHT - TICK_SIZE) / 2.0;
-            let tick = area(END_LEFT + gap, top + gap, TICK_SIZE, TICK_SIZE);
-            if row.is_ticked {
-                canvas.fill(tick, fade(TEXT, solid))?;
-            } else {
-                canvas.draw_outline(tick, fade(OUTLINE, solid))?;
-            }
-        } else if matches!(row.item, Item::Playlist(_)) && !row.is_dragged {
+            draw_tick(canvas, row.is_ticked, top, solid)?;
+        } else if has_end(row) {
             // The mouse swaps the wave for the play button.
             if row.is_playing && light < 1.0 {
-                let solid = solid * (1.0 - light);
-                let left = WAVE_LEFT - WAVE_GAP;
-                canvas.fill(area(left, top, RIGHT - left, ROW_HEIGHT), fade(back, solid))?;
+                let color = fade(TEXT, solid * (1.0 - light));
                 let middle = top + ROW_HEIGHT / 2.0;
-                self.wave
-                    .draw(canvas, WAVE_LEFT, middle, fade(TEXT, solid))?;
+                self.wave.draw(canvas, WAVE_LEFT, middle, color)?;
             }
             if light > 0.0 {
-                let solid = solid * light;
-                // It swaps its colours when the mouse is on it.
-                let end = area(END_LEFT, top, ROW_HEIGHT, ROW_HEIGHT);
-                canvas.fill(end, fade(mix(back, TEXT, glow.play), solid))?;
-                let color = fade(mix(TEXT, back, glow.play), solid);
-                canvas.draw_icon(PLAY_ICON, END_LEFT + END_GAP, top + END_GAP, color)?;
+                draw_play_button(canvas, glow.play, top, solid * light)?;
             }
         }
         // Last, so that the right end doesn't cover these.
         if row.is_dragged {
-            canvas.draw_outline(area(LEFT, top, ROOM, ROW_HEIGHT), fade(TEXT, solid))?;
+            canvas.draw_outline(space, fade(TEXT, solid))?;
         }
         if row.is_playing {
-            let space = area(LEFT, top, ROOM, ROW_HEIGHT);
             canvas.draw_brackets(space, BRACKET_LENGTH, fade(TEXT, solid))?;
         }
+        Ok(())
+    }
+
+    /// Draws what's on a row, apart from its right end.
+    fn draw_name(
+        &self,
+        canvas: &Canvas,
+        page: Page,
+        row: &Row,
+        top: f32,
+        solid: f32,
+        is_pointed: bool,
+    ) -> Result<()> {
+        match row.item {
+            Item::Playlist(index) => {
+                self.draw_playlist(canvas, index, row.is_inside, top, solid, is_pointed)?;
+            }
+            Item::Folder(index) => {
+                self.draw_folder(canvas, page, index, row.is_dragged, top, solid)?;
+            }
+            Item::NoFolder => {
+                if let Some(text) = &self.no_folder {
+                    let top = top + TEXT_DOWN;
+                    canvas.draw_paragraph(text, LEFT + EDGE, top, fade(MUTED, solid))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Draws a folder's arrow, its name and how many playlists are in it.
+    fn draw_folder(
+        &self,
+        canvas: &Canvas,
+        page: Page,
+        index: usize,
+        is_dragged: bool,
+        top: f32,
+        solid: f32,
+    ) -> Result<()> {
+        let Some(folder) = self.folders.get(&index) else {
+            return Ok(());
+        };
+        // On the pages for moving, folders don't open and there's no count.
+        if page != Page::List {
+            canvas.draw_text_picture(&folder.name, top, solid);
+            return Ok(());
+        }
+        // It's closed for as long as you drag it.
+        let icon = if folder.is_open && !is_dragged {
+            OPEN_ICON
+        } else {
+            CLOSED_ICON
+        };
+        canvas.draw_icon(icon, LEFT + EDGE, top + END_GAP, fade(TEXT, solid))?;
+
+        let text_top = top + TEXT_DOWN;
+        let new_name = (self.words.as_ref())
+            .and_then(|words| words.new_name.as_ref())
+            .filter(|_| playlists::renaming() == Some(index));
+        if let Some(name) = new_name {
+            // The name is a text box now, with a line below it.
+            let left = FOLDER_NAME_LEFT;
+            let line = area(left, top + ROW_HEIGHT - 1.0, RIGHT - left, 1.0);
+            canvas.fill(line, fade(TEXT, solid))?;
+            return self.draw_field(canvas, name, left, text_top, true, solid);
+        }
+        let left = (RIGHT - EDGE - folder.count.width).round();
+        canvas.draw_paragraph(&folder.count, left, text_top, fade(MUTED, solid))?;
+        canvas.draw_text_picture(&folder.name, top, solid);
         Ok(())
     }
 
@@ -825,8 +915,8 @@ impl ListPainter {
             None => canvas.draw_outline(square, fade(OUTLINE, solid))?,
         }
         let color = fade(TEXT, solid);
-        let left = left + EDGE + COVER_SIZE + COVER_GAP;
-        let text_top = top + (ROW_HEIGHT - LINE_HEIGHT) / 2.0;
+        let left = name_left(is_inside);
+        let text_top = top + TEXT_DOWN;
         let pointed = (self.pointed_name.as_ref()).filter(|name| is_pointed && name.key.1 == index);
         if let Some(name) = pointed
             && let Some(full) = &name.full
@@ -840,14 +930,34 @@ impl ListPainter {
                 canvas.draw_paragraph(full, start + full.width + SCROLL_GAP, text_top, color)
             });
         }
-        if let Some(name) = self.names.get(&(index, name_room(is_inside) as u32)) {
-            canvas.draw_paragraph(name, left, text_top, color)?;
+        if let Some(name) = self.names.get(&name_key(index, is_inside)) {
+            canvas.draw_text_picture(name, top, solid);
         }
         Ok(())
     }
 }
 
-/// How lit up a row should be with the mouse on pointed.
+/// Draws the small box at a row's right end, which you can tick.
+fn draw_tick(canvas: &Canvas, is_ticked: bool, top: f32, solid: f32) -> Result<()> {
+    let gap = (ROW_HEIGHT - TICK_SIZE) / 2.0;
+    let tick = area(END_LEFT + gap, top + gap, TICK_SIZE, TICK_SIZE);
+    if is_ticked {
+        canvas.fill(tick, fade(TEXT, solid))
+    } else {
+        canvas.draw_outline(tick, fade(OUTLINE, solid))
+    }
+}
+
+/// Draws a row's play button. It swaps its colours when the mouse is on it: `light`
+/// is how far that has got, from 0 to 1.
+fn draw_play_button(canvas: &Canvas, light: f32, top: f32, solid: f32) -> Result<()> {
+    let block = area(END_LEFT, top, ROW_HEIGHT, ROW_HEIGHT);
+    canvas.fill(block, fade(TEXT, light * solid))?;
+    let color = fade(mix(TEXT, BACKGROUND, light), solid);
+    canvas.draw_icon(PLAY_ICON, END_LEFT + END_GAP, top + END_GAP, color)
+}
+
+/// How lit up a row should be, when the mouse is on `pointed`.
 fn glow_for(item: Item, pointed: Option<Pointed>) -> Glow {
     match pointed {
         Some(pointed) if pointed.item == item => Glow {
@@ -870,6 +980,22 @@ fn draw_label(
     canvas.draw_paragraph(label, left, top, color)
 }
 
+/// The extra space in front of the playlists that are inside a folder.
+fn indent(is_inside: bool) -> f32 {
+    if is_inside { INDENT } else { 0.0 }
+}
+
+/// Which picture of a playlist's name to use. It looks different inside a folder,
+/// and on the pages where there's less room.
+fn name_key(index: usize, is_inside: bool) -> NameKey {
+    (index, name_room(is_inside) as u32, is_inside)
+}
+
+/// Where a playlist's name starts.
+fn name_left(is_inside: bool) -> f32 {
+    LEFT + indent(is_inside) + EDGE + COVER_SIZE + COVER_GAP
+}
+
 /// How much room there is for a playlist's name.
 fn name_room(is_inside: bool) -> f32 {
     let end = if playlists::page() == Page::List {
@@ -877,14 +1003,24 @@ fn name_room(is_inside: bool) -> f32 {
     } else {
         ROW_HEIGHT
     };
-    let indent = if is_inside { INDENT } else { 0.0 };
-    ROOM - indent - EDGE - COVER_SIZE - COVER_GAP - end
+    RIGHT - name_left(is_inside) - end
 }
 
 /// The same while the mouse is on it, as the play button takes up the end then.
 fn pointed_room(is_inside: bool) -> f32 {
-    let indent = if is_inside { INDENT } else { 0.0 };
-    ROOM - indent - EDGE - COVER_SIZE - COVER_GAP - ROW_HEIGHT
+    RIGHT - name_left(is_inside) - ROW_HEIGHT
+}
+
+/// The part of a row that's in sight, from `left` and `width` wide.
+fn part_in_sight(row: &Row, left: f32, width: f32) -> D2D_RECT_F {
+    let top = row.top.max(LIST_TOP);
+    let bottom = (row.top + ROW_HEIGHT).min(LIST_TOP + playlists::list_height());
+    area(left, top, width, bottom - top)
+}
+
+/// Whether a row has something at its right end: the wave or the play button.
+fn has_end(row: &Row) -> bool {
+    matches!(row.item, Item::Playlist(_)) && !row.is_dragged
 }
 
 /// How far a long name has scrolled, this long after the mouse got there. It rests,
@@ -916,36 +1052,6 @@ fn menu_choices(menu: Menu) -> [(PageButton, D2D_RECT_F); 2] {
     ]
 }
 
-impl Field {
-    /// `before` is what this text box looked like until now.
-    fn new(canvas: &Canvas, typed: &TextBox, room: f32, before: Option<&Field>) -> Result<Self> {
-        let letters = typed.text();
-        // Far more room than it needs, so that all of it is there.
-        let text = canvas.prepare_row(&letters, 10_000.0)?;
-        let mut places = Vec::new();
-        // We show capitals, and those can take up more letters: ß becomes SS.
-        let mut letter = 0;
-        for small in letters.chars() {
-            places.push(text.cursor_at(letter)?);
-            letter += small.to_uppercase().map(char::len_utf16).sum::<usize>();
-        }
-        places.push(text.width);
-        let cursor = typed.cursor();
-        let before = before.map_or(0.0, |before| before.scroll);
-        Ok(Self {
-            scroll: scroll_to(places[cursor], text.width, room, before),
-            text,
-            places,
-            cursor,
-            selection: typed.selection(),
-        })
-    }
-
-    fn is_empty(&self) -> bool {
-        self.places.len() == 1
-    }
-}
-
 /// How much to hide on the left of a text, so that its cursor is in sight. This
 /// moves it as little as possible from where it was.
 fn scroll_to(cursor: f32, width: f32, room: f32, before: f32) -> f32 {
@@ -964,8 +1070,15 @@ fn prepare_folder(canvas: &Canvas, index: usize) -> Result<FolderWords> {
     let (name, count, is_open) = playlists::folder(index);
     let room = RIGHT - EDGE - ROW_HEIGHT - FOLDER_NAME_LEFT;
     let count = canvas.prepare_row(&count.to_string(), ROOM)?;
+    // On the pages for moving, there's no arrow in front.
+    let left = if playlists::page() == Page::List {
+        FOLDER_NAME_LEFT
+    } else {
+        LEFT + EDGE
+    };
+    let name = canvas.prepare_row(&name, room)?;
     Ok(FolderWords {
-        name: canvas.prepare_row(&name, room)?,
+        name: canvas.picture_of(&name, left, TEXT_DOWN)?,
         count,
         is_open,
     })

@@ -2,23 +2,28 @@
 
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-use windows::core::{Result, w};
+use windows::core::Result;
 
 use crate::buttons::{BLOCK_SIZE, Button, draw_button};
-use crate::canvas::{
-    Canvas, Colors, ON_DARK, ON_LIGHT, PreparedLine, SMALL_COVER_RADIUS, area, fade,
-};
+use crate::canvas::{Canvas, PreparedLine, SMALL_COVER_RADIUS, area};
+use crate::colors::{CLASSIC, Colors, ON_DARK, ON_LIGHT, TEXT, fade};
 use crate::media::{NowPlaying, Played};
+use crate::settings;
 
 const PADDING: f32 = 12.0;
 
-/// How big the bar is when it starts opening.
+// The small brackets in the Classic bar's corners.
+const CORNER_LENGTH: f32 = 7.0;
+const CORNER_GAP: f32 = 2.0;
+
+/// How big the bar is when it starts opening: just enough for the four brackets.
 const SMALLEST_WIDTH: f32 = 14.0;
 const SMALLEST_HEIGHT: f32 = 16.0;
 
-/// How far the progress line is from the bottom.
+/// How far the progress line is from the bottom, which is level with the brackets.
 const PROGRESS_GAP: f32 = 2.0;
+/// The gap between that line and the brackets, if there are any.
+const BRACKET_ROOM: f32 = 4.0;
 
 // The album cover, and how far it is from the edges.
 const COVER_GAP: f32 = 6.0;
@@ -37,6 +42,15 @@ const CHANGE_DISTANCE: f32 = 24.0;
 const BUTTON_WIDTH: f32 = 36.0;
 /// Space after the last button, so its block is as far from the edge as the cover.
 const BUTTONS_GAP: f32 = COVER_GAP - (BUTTON_WIDTH - BLOCK_SIZE) / 2.0;
+
+/// The bar's buttons in order, from left to right.
+pub const BUTTONS: [Button; 3] = [Button::Previous, Button::PlayPause, Button::Next];
+
+/// Turns steady movement into one that starts quickly and slows down towards the
+/// end, which looks smoother. Both go from 0 to 1.
+pub fn ease(done: f32) -> f32 {
+    1.0 - (1.0 - done).powi(3)
+}
 
 /// Everything on the bar that moves.
 pub struct Motion {
@@ -93,9 +107,6 @@ impl Change {
     }
 }
 
-/// The bar's buttons in order, from left to right.
-pub const BUTTONS: [Button; 3] = [Button::Previous, Button::PlayPause, Button::Next];
-
 /// A song that's ready to draw.
 struct PreparedSong {
     title: PreparedLine,
@@ -117,7 +128,7 @@ pub struct Painter {
 impl Painter {
     pub fn new(window: HWND) -> Result<Painter> {
         Ok(Painter {
-            canvas: Canvas::new(window, taskbar_colors())?,
+            canvas: Canvas::new(window, bar_colors())?,
             current: None,
             old: None,
             opened: 1.0,
@@ -125,10 +136,16 @@ impl Painter {
         })
     }
 
-    /// Checks whether the taskbar has gone from dark to light, or back.
+    /// Checks whether you've picked another theme, or the taskbar has gone from dark
+    /// to light or back.
     pub fn update_colors(&mut self) {
-        self.canvas.colors = taskbar_colors();
+        self.canvas.colors = bar_colors();
         self.opening = None; // it still has the old ones
+    }
+
+    /// Whether the bar is a solid box with brackets, instead of only what's on it.
+    fn is_boxed(&self) -> bool {
+        self.canvas.colors == CLASSIC
     }
 
     /// Gets a new song's text and cover ready. This is the slow part, so it's
@@ -191,17 +208,24 @@ impl Painter {
     /// Draws the whole bar. `song` is `None` when Spotify isn't open.
     pub fn draw(&mut self, song: Option<&NowPlaying>, motion: &Motion) -> Result<()> {
         let muted = self.canvas.colors.muted;
-        self.canvas.draw(|| match song {
-            Some(song) => self.draw_song(song, motion),
-            None => self
-                .canvas
-                .draw_text("Nothing playing", 12.0, PADDING, 12.0, muted),
+        self.canvas.draw(|| {
+            // While the bar opens, the brackets move, so `show` draws them.
+            if self.is_boxed() && self.opened == 1.0 {
+                self.canvas
+                    .draw_corners((0.0, 0.0), CORNER_GAP, CORNER_LENGTH)?;
+            }
+            match song {
+                Some(song) => self.draw_song(song, motion),
+                None => self
+                    .canvas
+                    .draw_text("Nothing playing", 12.0, PADDING, 12.0, muted),
+            }
         })?;
         self.show()
     }
 
     /// Shows the bar, as open as it is now. It starts in the middle and spreads out
-    /// to both ends, while it fades in.
+    /// to both ends, brackets first, while the rest fades in.
     pub fn show(&mut self) -> Result<()> {
         let nothing_cut = POINT::default();
         if self.opened == 0.0 || self.opened == 1.0 {
@@ -221,15 +245,34 @@ impl Painter {
         let y = left_to_go(frame.height, SMALLEST_HEIGHT);
         // Nothing gets drawn outside of this.
         let space = area(x, y, frame.width - 2.0 * x, frame.height - 2.0 * y);
-        frame.draw_part(space, || frame.draw_canvas(&self.canvas, self.opened))?;
+        frame.draw_part(space, || {
+            frame.draw_canvas(&self.canvas, self.opened)?;
+            if !self.is_boxed() {
+                return Ok(());
+            }
+            let brackets = area(
+                x + CORNER_GAP,
+                y + CORNER_GAP,
+                frame.width - 2.0 * (x + CORNER_GAP),
+                frame.height - 2.0 * (y + CORNER_GAP),
+            );
+            frame.draw_brackets(brackets, CORNER_LENGTH, TEXT)
+        })?;
         frame.show(None, 1.0, nothing_cut)?;
         self.opening = Some(frame);
         Ok(())
     }
+
+    /// Draws the song that's playing, with its line and the buttons.
     fn draw_song(&self, song: &NowPlaying, motion: &Motion) -> Result<()> {
         if let Some(played) = &motion.progress {
-            // From the cover's left to the last button's right.
-            let left = COVER_GAP;
+            // Between the two bottom brackets, or else from the cover's left to the
+            // last button's right.
+            let left = if self.is_boxed() {
+                CORNER_GAP + CORNER_LENGTH + BRACKET_ROOM
+            } else {
+                COVER_GAP
+            };
             let right = self.canvas.width - left;
             let top = self.canvas.height - PROGRESS_GAP - 1.0;
             self.canvas.draw_progress(left, right, top, played.share)?;
@@ -286,24 +329,12 @@ impl Painter {
     }
 }
 
-/// The colours that are easy to read on your taskbar. Windows keeps track of
-/// whether it's dark or light.
-fn taskbar_colors() -> Colors {
-    let place = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
-    let mut is_light = 0u32;
-    let mut size = size_of::<u32>() as u32;
-    let found = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            place,
-            w!("SystemUsesLightTheme"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some((&raw mut is_light).cast()),
-            Some(&mut size),
-        )
-    };
-    if found.is_ok() && is_light != 0 {
+/// The colours for your theme. On the Acrylic one, they have to be easy to read on
+/// your taskbar, which can be dark or light.
+fn bar_colors() -> Colors {
+    if settings::is_classic() {
+        CLASSIC
+    } else if settings::has_light_taskbar() {
         ON_LIGHT
     } else {
         ON_DARK
